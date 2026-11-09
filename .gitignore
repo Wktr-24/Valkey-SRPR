@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Wyniki eksperymentów (surowe dane trzymamy poza gitem)
+/results/
+
+# Środowisko
+.env
+.idea/
+.vscode/
