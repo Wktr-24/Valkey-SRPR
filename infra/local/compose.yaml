@@ -1,0 +1,230 @@
+# Local environment of the distributed rate limiter.
+#
+# Run from the repository root:
+#   docker compose -f infra/local/compose.yaml up -d
+#   docker compose -f infra/local/compose.yaml wait cluster-init   # prints its exit code
+#
+# - valkey-1..6: Valkey Cluster nodes (3 primaries + 3 replicas after cluster-init;
+#   roles change after failovers), one named data volume each (AOF + nodes.conf);
+# - net-1..6: fault-injection helpers sharing the network namespace of node N
+#   (iptables / tc); the Valkey nodes themselves get no extra capabilities;
+# - cluster-init: one-shot container that creates the cluster if needed and waits
+#   until it is stable;
+# - valkey-standalone: single non-cluster node for comparing the cluster with a
+#   standalone server (profile "standalone").
+#
+# No ports are published on the host; everything talks over the "rl" network.
+# Application instances (app-1..3) will be added later.
+name: rl
+
+# Common definition of a cluster node. Experiment parameters come from
+# environment variables (defaults = project baseline: AOF with fsync every
+# second, no min-replicas limit) and override valkey.conf. They must be given on
+# every "up": with a different value Compose recreates all nodes.
+x-valkey-node: &valkey-node
+  image: valkey/valkey:9.2.0
+  command:
+    - valkey-server
+    - /etc/valkey/valkey.conf
+    - --cluster-node-timeout
+    - ${NODE_TIMEOUT:-5000}
+    - --appendfsync
+    - ${APPENDFSYNC:-everysec}
+    - --min-replicas-to-write
+    - ${MIN_REPLICAS_TO_WRITE:-0}
+    - --min-replicas-max-lag
+    - ${MIN_REPLICAS_MAX_LAG:-10}
+  # "valkey-cli ping" exits 0 even on an error reply, so the reply is checked.
+  healthcheck: &valkey-healthcheck
+    test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+    interval: 5s
+    timeout: 2s
+    retries: 5
+    start_period: 10s
+    start_interval: 1s
+
+# Fault-injection helper: joins the network namespace of its node, so iptables
+# and tc act on the node's eth0. After "docker start" of a killed node the helper
+# stays in the old (dead) namespace and must be restarted: docker restart -t 0 rl-net-N.
+x-net-sidecar: &net-sidecar
+  image: nicolaka/netshoot:v0.17
+  command: ["sleep", "infinity"]
+  cap_add: [NET_ADMIN]
+  # tini as PID 1, so "sleep" stops immediately on docker stop / restart.
+  init: true
+
+services:
+  valkey-1:
+    <<: *valkey-node
+    container_name: rl-valkey-1
+    volumes:
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+      - valkey-1-data:/data
+    networks:
+      rl:
+        ipv4_address: 172.25.0.11
+
+  valkey-2:
+    <<: *valkey-node
+    container_name: rl-valkey-2
+    volumes:
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+      - valkey-2-data:/data
+    networks:
+      rl:
+        ipv4_address: 172.25.0.12
+
+  valkey-3:
+    <<: *valkey-node
+    container_name: rl-valkey-3
+    volumes:
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+      - valkey-3-data:/data
+    networks:
+      rl:
+        ipv4_address: 172.25.0.13
+
+  valkey-4:
+    <<: *valkey-node
+    container_name: rl-valkey-4
+    volumes:
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+      - valkey-4-data:/data
+    networks:
+      rl:
+        ipv4_address: 172.25.0.14
+
+  valkey-5:
+    <<: *valkey-node
+    container_name: rl-valkey-5
+    volumes:
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+      - valkey-5-data:/data
+    networks:
+      rl:
+        ipv4_address: 172.25.0.15
+
+  valkey-6:
+    <<: *valkey-node
+    container_name: rl-valkey-6
+    volumes:
+      - ./valkey.conf:/etc/valkey/valkey.conf:ro
+      - valkey-6-data:/data
+    networks:
+      rl:
+        ipv4_address: 172.25.0.16
+
+  net-1:
+    <<: *net-sidecar
+    container_name: rl-net-1
+    network_mode: "service:valkey-1"
+    depends_on: [valkey-1]
+
+  net-2:
+    <<: *net-sidecar
+    container_name: rl-net-2
+    network_mode: "service:valkey-2"
+    depends_on: [valkey-2]
+
+  net-3:
+    <<: *net-sidecar
+    container_name: rl-net-3
+    network_mode: "service:valkey-3"
+    depends_on: [valkey-3]
+
+  net-4:
+    <<: *net-sidecar
+    container_name: rl-net-4
+    network_mode: "service:valkey-4"
+    depends_on: [valkey-4]
+
+  net-5:
+    <<: *net-sidecar
+    container_name: rl-net-5
+    network_mode: "service:valkey-5"
+    depends_on: [valkey-5]
+
+  net-6:
+    <<: *net-sidecar
+    container_name: rl-net-6
+    network_mode: "service:valkey-6"
+    depends_on: [valkey-6]
+
+  cluster-init:
+    image: valkey/valkey:9.2.0
+    container_name: rl-cluster-init
+    # One-shot: it must not be restarted automatically; a repeated "up" runs it
+    # again and it leaves an existing cluster untouched.
+    restart: "no"
+    command: ["sh", "/usr/local/bin/cluster-init.sh"]
+    environment:
+      CLUSTER_NODES: >-
+        172.25.0.11:6379 172.25.0.12:6379 172.25.0.13:6379
+        172.25.0.14:6379 172.25.0.15:6379 172.25.0.16:6379
+      CLUSTER_REPLICAS: "1"
+    volumes:
+      - ./cluster-init.sh:/usr/local/bin/cluster-init.sh:ro
+    # No fixed address: a one-shot client gets a dynamic one (see ip_range below),
+    # so "run --rm cluster-init" never collides with another instance.
+    networks: [rl]
+    depends_on:
+      valkey-1:
+        condition: service_healthy
+      valkey-2:
+        condition: service_healthy
+      valkey-3:
+        condition: service_healthy
+      valkey-4:
+        condition: service_healthy
+      valkey-5:
+        condition: service_healthy
+      valkey-6:
+        condition: service_healthy
+
+  valkey-standalone:
+    image: valkey/valkey:9.2.0
+    container_name: rl-valkey-standalone
+    profiles: [standalone]
+    # Non-cluster mode (no valkey.conf, cluster-enabled defaults to no) with the
+    # same durability as the cluster nodes: AOF only, RDB snapshots disabled.
+    command:
+      - valkey-server
+      - --save
+      - ""
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - ${APPENDFSYNC:-everysec}
+      - --dir
+      - /data
+      # Same reasoning as in valkey.conf: isolated network, no published ports.
+      - --protected-mode
+      - "no"
+    healthcheck: *valkey-healthcheck
+    volumes:
+      - valkey-standalone-data:/data
+    networks:
+      rl:
+        ipv4_address: 172.25.0.20
+
+networks:
+  rl:
+    name: rl
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.25.0.0/24
+          gateway: 172.25.0.1
+          # Dynamic addresses come only from the upper half; the fixed addresses
+          # of the services (.11-.16, .20, ...) lie outside it, so a container
+          # without a fixed address never takes the address of a stopped node.
+          ip_range: 172.25.0.128/25
+
+volumes:
+  valkey-1-data:
+  valkey-2-data:
+  valkey-3-data:
+  valkey-4-data:
+  valkey-5-data:
+  valkey-6-data:
+  valkey-standalone-data:
