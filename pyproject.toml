@@ -10,7 +10,9 @@ dependencies = []
 dev = [
     "pyright",
     "pytest",
+    "pytest-asyncio",
     "ruff",
+    "valkey-glide~=2.6.0",
 ]
 
 [build-system]
@@ -31,3 +33,8 @@ typeCheckingMode = "standard"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: needs a running Valkey server (VALKEY_HOST / VALKEY_PORT)",
+]
