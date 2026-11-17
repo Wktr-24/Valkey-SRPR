@@ -289,6 +289,9 @@ wheels = [
 name = "srpr"
 version = "0.1.0"
 source = { editable = "." }
+dependencies = [
+    { name = "valkey-glide" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -296,10 +299,10 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
-    { name = "valkey-glide" },
 ]
 
 [package.metadata]
+requires-dist = [{ name = "valkey-glide", specifier = "==2.6.0" }]
 
 [package.metadata.requires-dev]
 dev = [
@@ -307,7 +310,6 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
-    { name = "valkey-glide", specifier = "~=2.6.0" },
 ]
 
 [[package]]

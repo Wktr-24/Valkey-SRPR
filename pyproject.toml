@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "Rozproszony rate limiter oparty na Valkey"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    # The error mapping in srpr.store is verified against this exact version.
+    "valkey-glide==2.6.0",
+]
 
 [dependency-groups]
 dev = [
@@ -12,7 +15,6 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "ruff",
-    "valkey-glide~=2.6.0",
 ]
 
 [build-system]
