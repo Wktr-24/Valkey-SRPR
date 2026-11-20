@@ -101,3 +101,93 @@ i ponowne uruchomienie węzła tworzy nową przestrzeń sieciową, a `rl-net-N` 
 tylko `lo`. Dotyczy to `docker kill` lub `docker stop` z `docker start`, `docker restart`,
 `docker compose restart` oraz `up` po `kill`. Po każdym takim cyklu trzeba wykonać
 `docker restart -t 0 rl-net-N`. Reguły iptables i tc znikają razem ze starą przestrzenią sieciową.
+
+## Aplikacja
+
+Każda instancja to jeden proces aiohttp (`python -m srpr.app`) z jednym klientem valkey-glide
+(tryb `cluster` albo `standalone`). Aplikacja nie ponawia wywołań Valkey: błąd albo timeout
+oznacza decyzję według `FAIL_MODE`. Tak samo traktowany jest nieoczekiwany wyjątek strategii
+(w logu decyzji `error_type` = `other`, pełny traceback w logu diagnostycznym na poziomie ERROR).
+
+| Endpoint | Znaczenie |
+|---|---|
+| `GET /limited/{strategy}` | jedna decyzja limitera; 200 (wpuszczone, też fail-open), 429 (limit, `Retry-After`), 503 (limiter niedostępny przy `FAIL_MODE=closed`), 400 (brak lub zły `X-Client-Id`, za długi `X-Request-Id`), 404 (nieznana strategia) |
+| `GET /healthz` | proces żyje (bez kontaktu z Valkey) |
+| `GET /readyz` | Valkey odpowiada na PING (200), inaczej 503; nie wykrywa jeszcze martwego shardu ani braku biblioteki Functions |
+
+Nagłówki żądania: `X-Client-Id` (wymagany, znaki `[A-Za-z0-9._-]`, 1–64) i opcjonalny
+`X-Request-Id` (najwyżej 128 znaków, dłuższy daje 400 bez rekordu w logu decyzji; trafia tylko
+do logu decyzji, limiter go nie używa). Strategie dochodzą w kolejnych zmianach; do tego czasu
+każda nazwa strategii zwraca 404.
+
+### Zmienne środowiskowe
+
+| Zmienna | Domyślnie | Znaczenie |
+|---|---|---|
+| `INSTANCE_ID` | wymagana | nazwa instancji w logach i nagłówku `X-Instance-Id` |
+| `VALKEY_MODE` | wymagana | `cluster` albo `standalone` |
+| `VALKEY_NODES` | wymagana | adresy startowe `host[:port],…` (port domyślnie 6379) |
+| `RL_LIMIT` | wymagana | limit L (≥ 1) |
+| `RL_WINDOW_MS` | wymagana | okno W w ms (≥ 2) |
+| `FAIL_MODE` | `open` | `open` (wpuść, nagłówek `X-RateLimit-Degraded: fail-open`) albo `closed` (503) |
+| `VALKEY_REQUEST_TIMEOUT_MS` | `500` | timeout pojedynczego wywołania Valkey; ten sam limit obowiązuje przy nawiązywaniu połączenia, więc decyzja nie czeka dłużej także przed pierwszym połączeniem |
+| `RUN_ID` | `local` | identyfikator przebiegu w logu decyzji |
+| `RESULTS_DIR` | `results` (w obrazie `/results`) | katalog wyników; względna ścieżka liczy się od katalogu roboczego |
+| `DECISION_LOG_PATH` | `<RESULTS_DIR>/<RUN_ID>/decisions/<INSTANCE_ID>.jsonl` | log decyzji (JSONL, wiersz na żądanie); ustawiona jawnie ma pierwszeństwo przed `RESULTS_DIR` |
+| `LOG_LEVEL` | `INFO` | logi diagnostyczne: `DEBUG` (też access log, błędy Valkey i ostrzeżenia klienta GLIDE), `INFO`, `WARNING`, `ERROR`, `CRITICAL`; każdą decyzję i tak zapisuje log decyzji |
+| `PORT` | `8080` | port HTTP |
+
+### Log decyzji
+
+Jeden wiersz JSON na każde żądanie, które dotarło do decyzji limitera (odpowiedzi 400 i 404 nie
+mają rekordu), jeden plik na instancję i przebieg. Zapis jest buforowany i asynchroniczny: bufor jest
+zapisywany do pliku co 0,2 s (`flush_interval_s`). Przy zwykłym zatrzymaniu (SIGTERM,
+`docker stop`) trafia do pliku wszystko. Przy SIGKILL można stracić wszystkie rekordy, które czekają
+w buforze albo są właśnie zapisywane. Interwał 0,2 s nie ogranicza tej straty, bo gdy zapis na dysk
+się przeciąga, nowe rekordy dalej trafiają do bufora (bez limitu). Instancji aplikacji nie należy więc
+zatrzymywać przez SIGKILL, jeśli log decyzji ma być kompletny.
+
+Błąd zapisu (np. brak miejsca na dysku, brak uprawnień) kończy proces od razu z kodem 1 i wpisem
+CRITICAL w logu diagnostycznym, bez ponawiania: instancja, która odpowiadałaby dalej, gubiąc
+rekordy, po cichu psułaby dane eksperymentu.
+
+### Uruchomienie lokalne
+
+```sh
+docker run -d --name valkey-dev -p 127.0.0.1:6379:6379 valkey/valkey:9.2.0
+INSTANCE_ID=app-1 VALKEY_MODE=standalone VALKEY_NODES=127.0.0.1:6379 \
+  RL_LIMIT=100 RL_WINDOW_MS=60000 uv run python -m srpr.app
+curl -i localhost:8080/readyz
+```
+
+Log decyzji trafia wtedy do `results/local/decisions/app-1.jsonl` względem katalogu roboczego.
+
+### Obraz Dockera
+
+```sh
+docker build -t srpr-app .
+mkdir -p results
+docker run --rm --network host -v "$PWD/results:/results" -e INSTANCE_ID=app-1 \
+  -e VALKEY_MODE=standalone -e VALKEY_NODES=127.0.0.1:6379 -e RL_LIMIT=100 \
+  -e RL_WINDOW_MS=60000 srpr-app
+```
+
+Obraz bazuje na `python:3.13-slim` (nie Alpine: valkey-glide nie ma pakietów dla musl); uv jest
+używany tylko przy budowaniu i nie zostaje w obrazie. W obrazie `RESULTS_DIR=/results`, więc log
+decyzji trafia do `/results/<RUN_ID>/decisions/<INSTANCE_ID>.jsonl`; katalog `./results`
+montuje się jako `/results`. Proces działa jako użytkownik o UID 1000. Montowany katalog musi
+istnieć przed startem kontenera (inaczej Docker utworzy go jako root) i być zapisywalny dla tego
+użytkownika; pliki logu należą wtedy do użytkownika hosta o UID 1000.
+
+### Testy integracyjne
+
+`tests/integration/` sprawdza mapowanie błędów klienta na prawdziwym serwerze Valkey. Bez
+`VALKEY_HOST` testy są pomijane; z `VALKEY_REQUIRED=1` brak `VALKEY_HOST` jest błędem. Wymagają
+osobnego, jednorazowego serwera: jeden z testów na chwilę wstrzymuje wszystkich klientów serwera
+(`CLIENT PAUSE`).
+
+```sh
+docker run -d --name valkey-test -p 127.0.0.1:6380:6379 valkey/valkey:9.2.0
+VALKEY_HOST=127.0.0.1 VALKEY_PORT=6380 uv run pytest tests/integration
+docker rm -f valkey-test
+```
