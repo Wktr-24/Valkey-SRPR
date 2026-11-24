@@ -5,6 +5,9 @@ injector runs (through a fake Docker that records them) and the records of the e
 import pytest
 
 from srpr.faults import (
+    CommandError,
+    Docker,
+    commands,
     local_nodes,
 )
 from srpr.faults.cluster import (
@@ -362,3 +365,91 @@ def test_disagreeing_slot_maps_are_not_stable() -> None:
     # Slot 5461: valkey-1 (configEpoch 1) in the view of valkey-4, valkey-2 (configEpoch 2) in
     # all the others; the greater epoch wins, so the view of valkey-4 is the one that differs.
     assert problems_of(cluster) == ["valkey-4: 1 slots differ from the slot map by configEpoch"]
+
+
+# --- command builders -------------------------------------------------------------------------
+
+
+def test_partition_rules_per_address() -> None:
+    assert commands.partition_rules(["172.25.0.12", "172.25.0.31/32"]) == (
+        "*filter\n"
+        "-A RLFAULT -s 172.25.0.12/32 -j DROP\n-A RLFAULT -d 172.25.0.12/32 -j DROP\n"
+        "-A RLFAULT -s 172.25.0.31/32 -j DROP\n-A RLFAULT -d 172.25.0.31/32 -j DROP\n"
+        "COMMIT\n"
+    )
+
+
+def test_partition_rules_per_port() -> None:
+    rules = commands.partition_rules(["10.0.0.5"], ports=[6379, 16379]).splitlines()
+    assert len(rules) == 2 + 2 * 4
+    assert "-A RLFAULT -s 10.0.0.5/32 -p tcp --dport 6379 -j DROP" in rules
+    assert "-A RLFAULT -d 10.0.0.5/32 -p tcp --sport 16379 -j DROP" in rules
+
+
+@pytest.mark.parametrize("peer", ["172.25.0.12\n-F", "valkey-x", "", "::1", "172.25.0.300"])
+def test_partition_rules_reject_invalid_peers(peer: str) -> None:
+    with pytest.raises(ValueError):
+        commands.partition_rules([peer])
+
+
+def test_partition_rules_reject_bad_input() -> None:
+    with pytest.raises(ValueError):
+        commands.partition_rules([])
+    with pytest.raises(ValueError):
+        commands.partition_rules(["172.25.0.12"], ports=[0])
+
+
+def test_netem_args() -> None:
+    limit = ["limit", "100000"]
+    assert commands.netem_args(500) == [*limit, "delay", "500ms"]
+    assert commands.netem_args(0.5) == [*limit, "delay", "0.5ms"]
+    assert commands.netem_args(100, 20) == [
+        *limit,
+        "delay",
+        "100ms",
+        "20ms",
+        "distribution",
+        "normal",
+    ]
+    assert commands.netem_args(0, loss_pct=10) == [*limit, "delay", "0ms", "loss", "10%"]
+    assert commands.netem_args(0) == []  # nothing to install
+    for bad in [(-1, 0, 0), (100, 200, 0), (10, 0, 101), (0, 5, 0), (70_000, 0, 0)]:
+        with pytest.raises(ValueError):
+            commands.netem_args(*bad)
+
+
+def test_shell_scripts() -> None:
+    setup = commands.chain_setup_script()
+    assert "iptables -N RLFAULT" in setup and "iptables -I INPUT 1 -j RLFAULT" in setup
+    assert "iptables -I OUTPUT 1 -j RLFAULT" in setup
+    assert commands.heal_script().endswith("exec iptables -F RLFAULT")
+    assert "tc qdisc del dev eth1 root" in commands.clear_delay_script("eth1")
+    with pytest.raises(ValueError):
+        commands.replication_delay_script("eth0", "172.25.0.15; reboot", 6379, ["delay", "1ms"])
+
+
+async def test_shell_scripts_are_valid_sh() -> None:
+    scripts = [
+        commands.helper_check_script("eth0", "172.25.0.11") + "; " + commands.chain_setup_script(),
+        commands.heal_script(),
+        commands.clear_delay_script("eth0"),
+        commands.replication_delay_script("eth0", "172.25.0.15", 6379, commands.netem_args(500)),
+        snapshot_script("172.25.0.11", 6379),
+    ]
+    sh = Docker(executable="sh")
+    for script in scripts:
+        await sh.run("-n", "-c", script)  # parse only
+
+
+# --- docker runner and CLI ----------------------------------------------------------------------
+
+
+async def test_runner_returns_stdout_and_reports_stderr() -> None:
+    sh = Docker(executable="sh")
+    assert await sh.run("-c", "cat", input="hello") == "hello"
+    with pytest.raises(CommandError) as err:
+        await sh.run("-c", "echo out; echo boom >&2; exit 3")
+    assert err.value.returncode == 3 and err.value.output == "boom"
+    with pytest.raises(CommandError) as err:
+        await sh.run("-c", "sleep 5", time_limit=0.2)
+    assert err.value.returncode is None
