@@ -2,16 +2,27 @@
 and the topology built from recorded outputs, the iptables / tc command builders, the commands the
 injector runs (through a fake Docker that records them) and the records of the events file."""
 
+import asyncio
+import json
+import time
+import types
+from pathlib import Path
+
 import pytest
 
 from srpr.faults import (
+    ClusterUnstable,
     CommandError,
     Docker,
+    FaultError,
+    Faults,
     commands,
     local_nodes,
 )
+from srpr.faults import injector as injector_module
 from srpr.faults.cluster import (
     SEPARATOR,
+    Node,
     build_topology,
     merge_slot_map,
     parse_cluster_nodes,
@@ -20,6 +31,7 @@ from srpr.faults.cluster import (
     snapshot_script,
     stability_problems,
 )
+from srpr.limiter.keys import client_slot
 
 NODES = local_nodes()
 
@@ -113,6 +125,68 @@ class FakeCluster:
         return snaps, errors
 
 
+class FakeDocker(Docker):
+    """Records the commands and answers the inspection calls from a FakeCluster."""
+
+    def __init__(self, cluster: FakeCluster | None = None) -> None:
+        super().__init__()
+        self.cluster = cluster or FakeCluster()
+        self.calls: list[tuple[tuple[str, ...], str | None]] = []
+        self.failures: dict[str, str] = {}  # first argument or container -> stderr of a failure
+        self.exit_codes: dict[str, int] = {}  # container -> exit code of its failing exec
+        self.on_replication = lambda name: None  # hook run before each INFO replication reply
+        self.exec_delay = 0.0  # seconds every exec in a node container takes
+        self.limits: list[tuple[float, float, float | None]] = []  # (at, timeout(1), docker limit)
+
+    async def run(
+        self, *args: str, input: str | None = None, time_limit: float | None = None
+    ) -> str:
+        self.calls.append((args, input))
+        if args[0] in self.failures:
+            raise CommandError(["docker", *args], 1, self.failures[args[0]])
+        if args[0] == "info":
+            return "32\n"
+        if args[0] != "exec":
+            return ""
+        container, rest = (args[2], args[3:]) if args[1] == "-i" else (args[1], args[2:])
+        if container in self.cluster.down or container in self.failures:
+            error = self.cluster.down.get(container) or self.failures[container]
+            raise CommandError(["docker", *args], self.exit_codes.get(container, 1), error)
+        name = next((n.name for n in NODES if n.container == container), None)
+        if name is None:  # helper container
+            return ""
+        assert rest[0] == "timeout" and float(rest[1]) <= 5, rest  # always under timeout(1)
+        self.limits.append((time.monotonic(), float(rest[1]), time_limit))
+        if self.exec_delay:
+            await asyncio.sleep(self.exec_delay)
+        rest = rest[2:]
+        if rest[:2] == ("sh", "-c"):
+            return self.cluster.snapshot(name)
+        node = NODES[int(name[-1]) - 1]
+        assert rest[:6] == ("valkey-cli", "-e", "-h", node.ip, "-p", "6379"), rest
+        if rest[-2:] == ("info", "replication"):
+            self.on_replication(name)
+            return self.cluster.replication(name)
+        if rest[-1] == "ping":
+            return "PONG\n"
+        return "OK\n"
+
+
+def fake_faults(tmp_path: Path, cluster: FakeCluster | None = None) -> tuple[Faults, FakeDocker]:
+    docker = FakeDocker(cluster)
+    return Faults(tmp_path / "events.jsonl", docker=docker), docker
+
+
+def records(tmp_path: Path) -> list[dict]:
+    return [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+
+
+def cli(node: Node, *args: str) -> tuple[str, ...]:
+    """The docker arguments of one valkey-cli call of the injector."""
+    head = ("exec", node.container, "timeout", "5", "valkey-cli", "-e", "-h", node.ip)
+    return (*head, "-p", "6379", *args)
+
+
 # --- parsing --------------------------------------------------------------------------------
 
 
@@ -194,6 +268,11 @@ def failed_over() -> FakeCluster:
     return cluster
 
 
+def client_in_slots(first: int, last: int) -> str:
+    """A client id whose slot lies in [first, last]."""
+    return next(f"c{i}" for i in range(100_000) if first <= client_slot(f"c{i}") <= last)
+
+
 def test_topology_trusts_config_epochs_not_one_view() -> None:
     # valkey-1 is cut off and still sees the old layout (its own line: primary, configEpoch 1);
     # the others promoted valkey-5 with configEpoch 7.
@@ -206,6 +285,27 @@ def test_topology_trusts_config_epochs_not_one_view() -> None:
     v1 = topo.node("valkey-1")
     assert v1.role == "replica" and v1.primary == "valkey-5" and v1.slots == ()
     assert v1.own_slots == ((0, 5460),)  # it still claims its slots
+
+
+async def test_stale_voter_with_equal_current_epoch(tmp_path: Path) -> None:
+    # Review case: two views with current epoch 7. valkey-2 voted for valkey-5 (raising its
+    # currentEpoch) but still lists valkey-1 as the owner; valkey-5 serves the slots with
+    # configEpoch 7. Picking the first view with the highest currentEpoch returned valkey-1.
+    cluster = failed_over()
+    cluster.views["valkey-2"] = FakeCluster()
+    cluster.down.update(
+        {n.container: "not running" for n in NODES if n.name not in ("valkey-2", "valkey-5")}
+    )
+    snaps, errors = cluster.collect()
+    assert list(snaps) == ["valkey-2", "valkey-5"]
+    assert snaps["valkey-2"].current_epoch == snaps["valkey-5"].current_epoch == 7
+    topo = build_topology(NODES, snaps, errors)
+    assert topo.owner(0) == "valkey-5" and topo.view_of == "valkey-5"
+    assert topo.node("valkey-5").role == "primary" and topo.node("valkey-1").role == "replica"
+    faults, _ = fake_faults(tmp_path, cluster)
+    assert await faults.node_for(client_in_slots(0, 5460)) == "valkey-5"
+    problems = stability_problems(NODES, snaps, errors, {})
+    assert "valkey-2: 5461 slots differ from the slot map by configEpoch" in problems
 
 
 def test_stale_view_with_a_higher_current_epoch_loses() -> None:
@@ -365,6 +465,411 @@ def test_disagreeing_slot_maps_are_not_stable() -> None:
     # Slot 5461: valkey-1 (configEpoch 1) in the view of valkey-4, valkey-2 (configEpoch 2) in
     # all the others; the greater epoch wins, so the view of valkey-4 is the one that differs.
     assert problems_of(cluster) == ["valkey-4: 1 slots differ from the slot map by configEpoch"]
+
+
+async def test_wait_stable_waits_for_the_replicas(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    replies = {"n": 0}
+
+    def lagging(name: str) -> None:
+        # The first two checks see valkey-5 behind its primary, the following ones in sync.
+        replies["n"] += 1
+        docker.cluster.offsets["valkey-5"] = 900 if replies["n"] <= 6 else 1000
+
+    docker.on_replication = lagging
+    topo = await faults.wait_stable(timeout=10, stable_for=0, interval=0)
+    assert topo.owner(0) == "valkey-1"
+    (rec,) = records(tmp_path)
+    assert rec["action"] == "wait_stable" and rec["ok"] and rec["result"]["checks"] == 3
+    assert rec["result"]["primaries"] == {
+        "valkey-1": "0-5460",
+        "valkey-2": "5461-10922",
+        "valkey-3": "10923-16383",
+    }
+    assert rec["t_start_mono_ns"] <= rec["result"]["stable_since_mono_ns"] <= rec["t_end_mono_ns"]
+    assert rec["result"]["stable_since_host_ms"] >= rec["t_start_host_ms"]
+    assert "problems" not in rec["result"]
+
+
+async def test_wait_stable_restarts_the_window_after_a_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One check per second of a fake clock; check 3 sees a problem. With stable_for=2.5 the
+    # window opened by check 1 would close at check 4; the problem restarts it at check 4, so
+    # wait_stable may return only at check 7 (7 - 4 >= 2.5).
+    faults, docker = fake_faults(tmp_path)
+    clock = {"t": 0.0, "replies": 0}
+    monkeypatch.setattr(
+        injector_module, "time", types.SimpleNamespace(monotonic=lambda: clock["t"])
+    )
+
+    def tick(name: str) -> None:
+        clock["replies"] += 1
+        check = (clock["replies"] - 1) // 3 + 1  # three replicas are read per check
+        clock["t"] = float(check)
+        docker.cluster.offsets["valkey-5"] = 900 if check == 3 else 1000
+
+    docker.on_replication = tick
+    await faults.wait_stable(timeout=60, stable_for=2.5, interval=0)
+    (rec,) = records(tmp_path)
+    assert rec["result"]["checks"] == 7
+
+
+async def test_wait_stable_timeout(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    cluster.down["rl-valkey-2"] = "container is not running"
+    faults, _ = fake_faults(tmp_path, cluster)
+    with pytest.raises(ClusterUnstable) as err:
+        await faults.wait_stable(timeout=0.2, stable_for=1, interval=0.05)
+    assert "valkey-2: no reply (container is not running)" in err.value.problems
+    (rec,) = records(tmp_path)
+    assert not rec["ok"] and "container is not running" in rec["error"]
+    assert rec["result"]["checks"] >= 2 and rec["result"]["problems"] == err.value.problems
+
+
+async def test_wait_stable_does_not_succeed_after_the_deadline(tmp_path: Path) -> None:
+    # Review case: a healthy cluster, but with interval > timeout the only check before the
+    # deadline (at about 0 s) cannot confirm a 0.05 s window; the old loop slept the whole
+    # interval and returned success after 0.25 s with ok=true.
+    faults, _ = fake_faults(tmp_path)
+    started = time.monotonic()
+    with pytest.raises(ClusterUnstable, match="no check before the deadline confirmed 0.05 s"):
+        await faults.wait_stable(timeout=0.1, stable_for=0.05, interval=0.25)
+    assert time.monotonic() - started < 0.1 + 0.05
+    (rec,) = records(tmp_path)
+    assert rec["ok"] is False and rec["result"]["checks"] == 1
+    assert rec["duration_ms"] < 150
+
+
+async def test_wait_stable_never_waits_past_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Slow docker (30 ms per exec), a window that cannot be reached: every pause and every
+    # in-container timeout must fit in the time left.
+    faults, docker = fake_faults(tmp_path)
+    docker.exec_delay = 0.03
+    sleeps: list[tuple[float, float]] = []
+
+    async def recording_sleep(seconds: float) -> None:
+        sleeps.append((time.monotonic(), seconds))
+        await asyncio.sleep(seconds)
+
+    fake_asyncio = types.SimpleNamespace(
+        sleep=recording_sleep, gather=asyncio.gather, timeout=asyncio.timeout
+    )
+    monkeypatch.setattr(injector_module, "asyncio", fake_asyncio)
+    started = time.monotonic()
+    deadline = started + 0.5
+    with pytest.raises(ClusterUnstable):
+        await faults.wait_stable(timeout=0.5, stable_for=10, interval=0.2)
+    assert time.monotonic() <= deadline + 0.05
+    assert sleeps and all(at + seconds <= deadline + 0.005 for at, seconds in sleeps)
+    assert sleeps[-1][1] < 0.2  # the last pause was cut to the time left
+    assert docker.limits and all(at + limit <= deadline + 0.005 for at, limit, _ in docker.limits)
+
+
+async def test_wait_stable_ends_a_hanging_check_at_the_deadline(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    docker.exec_delay = 30  # docker exec never returns in time
+    started = time.monotonic()
+    with pytest.raises(ClusterUnstable, match="did not finish before the deadline"):
+        await faults.wait_stable(timeout=0.2, stable_for=0, interval=0.05)
+    assert time.monotonic() - started < 0.2 + 0.05
+    assert not records(tmp_path)[0]["ok"]
+
+
+@pytest.mark.parametrize(("limit", "succeeds"), [(3.0, True), (2.5, False)])
+async def test_wait_stable_needs_the_full_window_before_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: float, succeeds: bool
+) -> None:
+    # Fake clock, one check per second, the cluster stable from the start: check 1 (t=1) opens
+    # the window, check 3 (t=3) closes a 2 s window - in time only for a 3 s timeout.
+    faults, docker = fake_faults(tmp_path)
+    clock = {"t": 0.0, "replies": 0}
+    monkeypatch.setattr(
+        injector_module, "time", types.SimpleNamespace(monotonic=lambda: clock["t"])
+    )
+
+    def tick(name: str) -> None:
+        clock["replies"] += 1
+        clock["t"] = float((clock["replies"] - 1) // 3 + 1)  # three replicas per check
+
+    docker.on_replication = tick
+    if succeeds:
+        await faults.wait_stable(timeout=limit, stable_for=2, interval=0)
+    else:
+        with pytest.raises(ClusterUnstable):
+            await faults.wait_stable(timeout=limit, stable_for=2, interval=0)
+    (rec,) = records(tmp_path)
+    assert rec["ok"] is succeeds and rec["result"]["checks"] == 3
+
+
+async def test_hung_valkey_cli_is_reported_as_no_reply(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    docker.failures["rl-valkey-4"] = ""
+    docker.exit_codes["rl-valkey-4"] = 124  # timeout(1) in the container ended valkey-cli
+    topo = await faults.topology()
+    assert topo.node("valkey-4").error == "no reply within 5 s"
+
+
+# --- operations -------------------------------------------------------------------------------
+
+
+async def test_node_for_uses_the_application_slot(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    slot = client_slot("client-a")
+    expected = "valkey-1" if slot <= 5460 else "valkey-2" if slot <= 10922 else "valkey-3"
+    assert await faults.node_for("client-a") == expected
+    assert all(c[2:4] == ("timeout", "5") and c[4] == "sh" for c, _ in docker.calls)
+    (rec,) = records(tmp_path)
+    assert rec["result"] == {"slot": slot, "node": expected}
+    with pytest.raises(ValueError):
+        await faults.node_for("a}b")
+    assert not records(tmp_path)[1]["ok"]
+
+
+async def test_start_restarts_the_helper_and_waits_for_ping(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    await faults.start("valkey-2")
+    calls = [c for c, _ in docker.calls]
+    assert calls[:2] == [("start", "rl-valkey-2"), ("restart", "-t", "0", "rl-net-2")]
+    assert calls[2] == cli(NODES[1], "ping")
+    result = records(tmp_path)[0]["result"]
+    assert {"started_host_ms", "started_mono_ns"} <= set(result) and result["helper_restarted"]
+
+
+async def test_failed_start_keeps_the_partial_result(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    docker.failures["restart"] = "No such container: rl-net-2"
+    with pytest.raises(CommandError):
+        await faults.start("valkey-2")
+    (rec,) = records(tmp_path)
+    assert not rec["ok"] and "started_mono_ns" in rec["result"]
+    assert "helper_restarted" not in rec["result"]
+
+
+async def test_process_commands(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    await faults.kill("valkey-1")
+    await faults.stop("valkey-3", failover=True)
+    await faults.pause("valkey-4")
+    await faults.unpause("valkey-4")
+    await faults.throttle_cpu("valkey-5", 0.25)
+    await faults.unthrottle("valkey-5")
+    await faults.isolate("valkey-6")
+    await faults.reconnect("valkey-6")
+    assert [c for c, _ in docker.calls] == [
+        ("kill", "rl-valkey-1"),
+        cli(NODES[2], "config", "set", "shutdown-on-sigterm", "failover"),
+        ("stop", "rl-valkey-3"),
+        ("pause", "rl-valkey-4"),
+        ("unpause", "rl-valkey-4"),
+        ("info", "--format", "{{.NCPU}}"),
+        ("update", "--cpus", "0.25", "rl-valkey-5"),
+        ("update", "--cpus", "32", "rl-valkey-5"),
+        ("network", "disconnect", "rl", "rl-valkey-6"),
+        ("network", "connect", "--ip", "172.25.0.16", "rl", "rl-valkey-6"),
+    ]
+    recs = records(tmp_path)
+    assert [r["action"] for r in recs] == [
+        "kill",
+        "stop",
+        "pause",
+        "unpause",
+        "throttle_cpu",
+        "unthrottle",
+        "isolate",
+        "reconnect",
+    ]
+    stop = recs[1]
+    assert stop["t_start_mono_ns"] < stop["result"]["stop_called_mono_ns"] < stop["t_end_mono_ns"]
+
+
+async def test_config_set_on_all_nodes(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    await faults.config_set("all", "cluster-node-timeout", 2000)
+    calls = sorted(c for c, _ in docker.calls)
+    assert calls == [cli(n, "config", "set", "cluster-node-timeout", "2000") for n in NODES]
+    (rec,) = records(tmp_path)
+    assert (rec["action"], rec["target"], rec["ok"]) == ("config_set", "all", True)
+    assert rec["params"] == {"parameter": "cluster-node-timeout", "value": 2000}
+    assert rec["result"] == {"nodes": [n.name for n in NODES]}
+
+
+async def test_config_set_on_one_node(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    await faults.config_set("valkey-3", "min-replicas-to-write", "1")
+    expected = cli(NODES[2], "config", "set", "min-replicas-to-write", "1")
+    assert [c for c, _ in docker.calls] == [expected]
+
+
+async def test_config_set_reports_failed_nodes(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    cluster.down["rl-valkey-2"] = "container is not running"
+    faults, _ = fake_faults(tmp_path, cluster)
+    with pytest.raises(FaultError, match="failed on valkey-2: container is not running"):
+        await faults.config_set("all", "cluster-node-timeout", 2000)
+    (rec,) = records(tmp_path)
+    assert not rec["ok"] and rec["result"]["failed"] == ["valkey-2"]
+    assert len(rec["result"]["nodes"]) == 5
+    for bad in ["cluster node timeout", "x;y", ""]:
+        with pytest.raises(ValueError):
+            await faults.config_set("all", bad, 1)
+
+
+async def test_throttle_rejects_zero(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    with pytest.raises(ValueError):
+        await faults.throttle_cpu("valkey-1", 0)
+    assert not any(c[0] == "update" for c, _ in docker.calls)
+
+
+async def test_partition_from_cluster(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    await faults.partition("valkey-2", faults.other_nodes("valkey-2"))
+    (args, rules) = docker.calls[0]
+    assert args[:5] == ("exec", "-i", "rl-net-2", "sh", "-c")
+    assert args[5].startswith(commands.helper_check_script("eth0", "172.25.0.12") + "; ")
+    assert args[5].endswith("&& exec iptables-restore --noflush")
+    assert rules == commands.partition_rules(
+        ["172.25.0.11", "172.25.0.13", "172.25.0.14", "172.25.0.15", "172.25.0.16"]
+    )
+    rec = records(tmp_path)[0]
+    assert rec["params"]["peers"] == ["valkey-1", "valkey-3", "valkey-4", "valkey-5", "valkey-6"]
+    assert rec["result"]["addresses"][0] == "172.25.0.11/32"
+
+
+@pytest.mark.parametrize("peer", ["valkey-2", "172.25.0.12", "172.25.0.0/24"])
+async def test_partition_rejects_peers_with_the_node_address(tmp_path: Path, peer: str) -> None:
+    faults, docker = fake_faults(tmp_path)
+    with pytest.raises(ValueError, match="cut off from itself"):
+        await faults.partition("valkey-2", ["valkey-1", peer])
+    assert not docker.calls and not records(tmp_path)[0]["ok"]
+
+
+async def test_partition_rejects_a_string_of_peers(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    with pytest.raises(TypeError, match="list of node names"):
+        await faults.partition("valkey-1", "valkey-2")
+    with pytest.raises(TypeError, match="list of port numbers"):
+        await faults.partition("valkey-1", ["valkey-2"], 6379)  # type: ignore[arg-type]
+    assert not docker.calls
+
+
+def test_other_nodes_skip_nodes_sharing_the_address() -> None:
+    # Two nodes per machine (host networking): rules by address would also hit the neighbour.
+    nodes = [
+        Node("a1", "a1", "h1", "10.0.0.1", 6379),
+        Node("a2", "a2", "h1", "10.0.0.1", 6380),
+        Node("b1", "b1", "h2", "10.0.0.2", 6379),
+    ]
+    faults = Faults(nodes=nodes, docker=FakeDocker())
+    assert faults.other_nodes("a1") == ["b1"]
+
+
+async def test_delay_commands(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    await faults.delay("valkey-1", 100, jitter=20, loss=1.5)
+    await faults.delay("valkey-1", 500, only_replication_to="valkey-5")
+    await faults.clear_delay("valkey-1")
+    await faults.heal("valkey-1")
+    whole, repl, clear, heal = (c for c, _ in docker.calls)
+    assert whole[:4] == ("exec", "rl-net-1", "sh", "-c")
+    check = commands.helper_check_script("eth0", "172.25.0.11")
+    netem = "netem limit 100000 delay 100ms 20ms distribution normal loss 1.5%"
+    assert whole[4] == f"{check}; exec tc qdisc replace dev eth0 root {netem}"
+    assert repl[:4] == ("exec", "rl-net-1", "sh", "-c")
+    assert "match ip dst 172.25.0.15/32 match ip sport 6379 0xffff flowid 1:4" in repl[4]
+    assert "netem limit 100000 delay 500ms" in repl[4]
+    assert clear[2:4] == heal[2:4] == ("sh", "-c")
+    recs = records(tmp_path)
+    assert recs[1]["params"] == {
+        "ms": 500,
+        "jitter": 0,
+        "loss": 0,
+        "only_replication_to": "valkey-5",
+    }
+    assert recs[0]["result"] == {"applied": True}
+
+
+async def test_zero_delay_is_a_recorded_no_op(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    await faults.delay("valkey-1", 0, only_replication_to="valkey-5")
+    assert not docker.calls
+    (rec,) = records(tmp_path)
+    assert rec["ok"] and rec["result"] == {"applied": False}
+    with pytest.raises(ValueError):
+        await faults.delay("valkey-1", 0, only_replication_to="valkey-9")
+
+
+async def test_failed_command_raises_and_is_recorded(tmp_path: Path) -> None:
+    faults, docker = fake_faults(tmp_path)
+    docker.failures["kill"] = "Error response from daemon: container rl-valkey-2 is not running"
+    with pytest.raises(CommandError, match="is not running"):
+        await faults.kill("valkey-2")
+    (rec,) = records(tmp_path)
+    assert rec["action"] == "kill" and rec["target"] == "valkey-2" and rec["ok"] is False
+    assert rec["error"].startswith("CommandError: docker kill rl-valkey-2: exit 1: Error response")
+
+
+async def test_event_record_format(tmp_path: Path) -> None:
+    faults, _ = fake_faults(tmp_path)
+    await faults.pause("valkey-3")
+    (rec,) = records(tmp_path)
+    assert list(rec) == [
+        "t_start_host_ms",
+        "t_end_host_ms",
+        "t_start_mono_ns",
+        "t_end_mono_ns",
+        "duration_ms",
+        "action",
+        "target",
+        "params",
+        "result",
+        "ok",
+        "error",
+    ]
+    assert rec["t_start_host_ms"] <= rec["t_end_host_ms"]
+    assert rec["t_start_mono_ns"] <= rec["t_end_mono_ns"]
+    assert rec["duration_ms"] == round((rec["t_end_mono_ns"] - rec["t_start_mono_ns"]) / 1e6, 3)
+    assert (rec["action"], rec["target"], rec["params"], rec["result"], rec["ok"]) == (
+        "pause",
+        "valkey-3",
+        {},
+        None,
+        True,
+    )
+    assert rec["error"] is None
+
+
+async def test_no_events_file_without_path() -> None:
+    faults = Faults(docker=FakeDocker())
+    await faults.kill("valkey-1")
+    assert faults.events.path is None
+
+
+async def test_save_snapshot(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    cluster.down["rl-valkey-6"] = "container is paused"
+    faults, _ = fake_faults(tmp_path, cluster)
+    directory = await faults.save_snapshot(tmp_path / "run", "before")
+    assert directory == tmp_path / "run" / "cluster" / "before"
+    assert sorted(p.name for p in directory.iterdir()) == [f"{n.name}.txt" for n in NODES]
+    text = (directory / "valkey-1.txt").read_text()
+    assert text.startswith("## valkey-1 172.25.0.11:6379 taken_host_ms=")
+    for header in (
+        "## CLUSTER INFO\ncluster_state:ok",
+        "## CLUSTER NODES\n",
+        "## INFO replication",
+    ):
+        assert header in text
+    assert "\r" not in text and "myself,master" in text
+    assert (directory / "valkey-6.txt").read_text().endswith("## ERROR\ncontainer is paused\n")
+    (rec,) = records(tmp_path)
+    assert rec["action"] == "snapshot" and rec["result"]["unreachable"] == ["valkey-6"]
+    for bad in ["..", "a/b", ""]:
+        with pytest.raises(ValueError):
+            await faults.save_snapshot(tmp_path / "run", bad)
 
 
 # --- command builders -------------------------------------------------------------------------

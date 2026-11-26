@@ -9,7 +9,6 @@ the outcome is unknown, so a retry could count the same request twice.
 
 import logging
 import os
-import re
 import sys
 import time
 import uuid
@@ -20,14 +19,12 @@ from aiohttp import web
 from srpr.config import Config, ConfigError, load_config
 from srpr.decision_log import DecisionKind, DecisionLog, DecisionRecord
 from srpr.limiter import Decision, LimiterUnavailable, Strategy
-from srpr.limiter.keys import client_slot
+from srpr.limiter.keys import CLIENT_ID, client_slot
 from srpr.logs import setup_logging
 from srpr.store import ValkeyStore, shorten
 
 logger = logging.getLogger(__name__)
 
-# X-Client-Id becomes part of a key name: braces would change the hash tag.
-CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 # X-Request-Id is only copied to the decision log; the bound keeps log lines small.
 MAX_CLIENT_REQUEST_ID = 128
 

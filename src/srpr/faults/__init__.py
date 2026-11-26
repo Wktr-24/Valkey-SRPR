@@ -7,11 +7,14 @@ every operation is recorded in the events file of the run. Command line: ``pytho
 
 from srpr.faults.cluster import Node, NodeState, Topology, local_nodes
 from srpr.faults.docker import CommandError, Docker, FaultError
+from srpr.faults.injector import ClusterUnstable, Faults
 
 __all__ = [
+    "ClusterUnstable",
     "CommandError",
     "Docker",
     "FaultError",
+    "Faults",
     "Node",
     "NodeState",
     "Topology",

@@ -5,15 +5,19 @@ and a strategy can touch several of them in one atomic function call.
 """
 
 import binascii
+import re
 
 KEY_PREFIX = "rl"
 CLUSTER_SLOTS = 16384
+# Valid client id (X-Client-Id header): it becomes part of a key name, and braces would change
+# the hash tag (and so the slot).
+CLIENT_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 def client_key(client_id: str, suffix: str) -> str:
     """Key of ``client_id`` for one strategy, e.g. ``rl:{alice}:fw``.
 
-    ``client_id`` must already be validated (no braces), otherwise the hash tag would change.
+    ``client_id`` must already be validated (CLIENT_ID), otherwise the hash tag would change.
     """
     return f"{KEY_PREFIX}:{{{client_id}}}:{suffix}"
 

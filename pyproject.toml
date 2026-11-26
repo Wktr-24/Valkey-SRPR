@@ -41,4 +41,5 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: needs a running Valkey server (VALKEY_HOST / VALKEY_PORT)",
+    "docker: needs the local Docker Compose environment (infra/local/compose.yaml) and RL_DOCKER_TESTS=1",
 ]

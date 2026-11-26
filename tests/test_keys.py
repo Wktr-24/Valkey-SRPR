@@ -2,7 +2,7 @@
 
 import pytest
 
-from srpr.limiter.keys import client_key, client_slot, key_slot
+from srpr.limiter.keys import CLIENT_ID, client_key, client_slot, key_slot
 
 # Expected slots were checked with CLUSTER KEYSLOT on Valkey 9.2.0.
 VECTORS = [
@@ -36,3 +36,13 @@ def test_all_keys_of_a_client_share_its_slot() -> None:
     assert slot == 1078
     for suffix in ("naive", "fw", "sw"):
         assert key_slot(client_key("client:A", suffix)) == slot
+
+
+@pytest.mark.parametrize("client_id", ["alice", "client-1", "a.b_C-9", "x" * 64])
+def test_client_id_accepts_valid_ids(client_id: str) -> None:
+    assert CLIENT_ID.fullmatch(client_id)
+
+
+@pytest.mark.parametrize("client_id", ["", "x" * 65, "a{b}", "a b", "a:b", "zażółć"])
+def test_client_id_rejects_ids_that_could_change_the_key(client_id: str) -> None:
+    assert not CLIENT_ID.fullmatch(client_id)
