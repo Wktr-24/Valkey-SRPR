@@ -20,6 +20,7 @@ from srpr.faults import (
     local_nodes,
 )
 from srpr.faults import injector as injector_module
+from srpr.faults.__main__ import format_topology, parser
 from srpr.faults.cluster import (
     SEPARATOR,
     Node,
@@ -393,6 +394,14 @@ def test_topology_marks_unreachable_nodes() -> None:
     assert not v2.reachable and v2.error == "container is not running"
     assert v2.role == "primary" and "fail?" in v2.flags and v2.cluster_state is None
     assert topo.owner(6373) == "valkey-2"  # still owns the slots until the failover
+
+
+def test_format_topology_lists_every_node() -> None:
+    cluster = FakeCluster()
+    cluster.down["rl-valkey-6"] = "container is paused"
+    text = format_topology(build_topology(NODES, *cluster.collect()))
+    assert "valkey-1  172.25.0.11:6379  primary" in text
+    assert "unreachable: container is paused" in text
 
 
 # --- stability --------------------------------------------------------------------------------
@@ -958,3 +967,24 @@ async def test_runner_returns_stdout_and_reports_stderr() -> None:
     with pytest.raises(CommandError) as err:
         await sh.run("-c", "sleep 5", time_limit=0.2)
     assert err.value.returncode is None
+
+
+def test_cli_arguments() -> None:
+    args = parser().parse_args(["--events", "e.jsonl", "partition", "valkey-1", "--from-cluster"])
+    assert (args.command, args.node, args.from_cluster, args.events) == (
+        "partition",
+        "valkey-1",
+        True,
+        "e.jsonl",
+    )
+    args = parser().parse_args(["config-set", "all", "cluster-node-timeout", "2000"])
+    assert (args.command, args.node, args.parameter, args.value) == (
+        "config-set",
+        "all",
+        "cluster-node-timeout",
+        "2000",
+    )
+    args = parser().parse_args(["snapshot", "results/r1", "before"])
+    assert (args.command, args.run_dir, args.label) == ("snapshot", "results/r1", "before")
+    args = parser().parse_args(["delay", "valkey-1", "500", "--replication-to", "valkey-5"])
+    assert (args.ms, args.jitter, args.replication_to) == (500.0, 0, "valkey-5")

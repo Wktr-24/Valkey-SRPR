@@ -191,3 +191,120 @@ docker run -d --name valkey-test -p 127.0.0.1:6380:6379 valkey/valkey:9.2.0
 VALKEY_HOST=127.0.0.1 VALKEY_PORT=6380 uv run pytest tests/integration
 docker rm -f valkey-test
 ```
+
+## Wstrzykiwanie awarii
+
+Moduł `srpr.faults` (klasa `Faults`, operacje asynchroniczne) wstrzykuje awarie w lokalny klaster
+i odczytuje jego stan. Wszystkie polecenia idą przez Docker CLI (`docker exec` w kontenerach
+`rl-valkey-N` i `rl-net-N`), bez roota i bez dodatkowych pakietów. Węzły mają nazwy usług:
+`valkey-1`…`valkey-6`.
+
+| Operacja (Python) | CLI | Realizacja |
+|---|---|---|
+| `topology()` | `topology [--json]` | CLUSTER INFO, CLUSTER NODES i INFO replication z każdego węzła |
+| `node_for(client)` | `node-for CLIENT` | slot klienta liczony jak w logu decyzji (`srpr.limiter.keys.client_slot`), potem właściciel slotu |
+| `wait_stable(timeout, stable_for)` | `stable [--timeout S] [--stable-for S]` | te same warunki co w `cluster-init` |
+| `kill` / `start` | `kill N`, `start N` | `docker kill`; `docker start` + `docker restart -t 0 rl-net-N` + czekanie na PING |
+| `stop(node, failover)` | `stop N [--failover]` | `shutdown-on-sigterm` + `docker stop` |
+| `partition(node, peers, ports)` / `heal` | `partition N --from-cluster` albo `--peers …` (`--ports …`), `heal N` | iptables, łańcuch `RLFAULT` w przestrzeni sieciowej węzła |
+| `isolate` / `reconnect` | `isolate N`, `reconnect N` | `docker network disconnect` / `connect --ip` |
+| `delay(node, ms, jitter, loss, only_replication_to)` / `clear_delay` | `delay N MS [--jitter MS] [--loss %] [--replication-to R]`, `clear-delay N` | tc netem na `eth0` węzła |
+| `pause` / `unpause` | `pause N`, `unpause N` | `docker pause` / `unpause` |
+| `throttle_cpu(node, cpus)` / `unthrottle` | `throttle N CPUS`, `unthrottle N` | `docker update --cpus` |
+| `config_set(node, parameter, value)` | `config-set N\|all PARAMETR WARTOŚĆ` | `CONFIG SET` na jednym albo na wszystkich węzłach (`"all"`) |
+| `save_snapshot(run_dir, label)` | `snapshot RUN_DIR ETYKIETA` | surowe CLUSTER INFO, CLUSTER NODES i INFO replication każdego węzła w `RUN_DIR/cluster/ETYKIETA/<węzeł>.txt` |
+
+Każda operacja dopisuje jeden wiersz JSON do pliku zdarzeń przebiegu (`results/<run_id>/events.jsonl`,
+w CLI opcja `--events`), także wtedy, gdy się nie powiedzie. Pola: `t_start_host_ms`,
+`t_end_host_ms` (zegar ścienny hosta, ten sam co w logu decyzji aplikacji), `t_start_mono_ns`,
+`t_end_mono_ns` (zegar monotoniczny), `duration_ms`, `action`, `target`, `params`, `result`
+(np. węzeł i slot znalezione przez `node_for`, a przy `wait_stable` chwila, od której klaster był
+stabilny), `ok`, `error`. Faktyczny moment awarii leży między początkiem a końcem polecenia.
+Nieudane polecenie zgłasza `CommandError` z treścią stderr, a jego rekord zachowuje to, co zdążyło się
+wykonać (np. `start`: chwila `docker start`). Rekord powstaje po zakończeniu operacji, więc przy
+operacjach równoległych kolejność wierszy w pliku nie jest kolejnością startu. Przed analizą trzeba
+sortować po `t_start_mono_ns`.
+
+```sh
+uv run python -m srpr.faults stable                  # przed każdą awarią
+uv run python -m srpr.faults node-for client-a       # np. valkey-2
+uv run python -m srpr.faults --events results/demo/events.jsonl kill valkey-2
+uv run python -m srpr.faults topology                # po ~7 s sloty przejmuje replika
+uv run python -m srpr.faults --events results/demo/events.jsonl start valkey-2
+uv run python -m srpr.faults partition valkey-1 --from-cluster
+uv run python -m srpr.faults heal valkey-1
+uv run python -m srpr.faults delay valkey-1 500 --replication-to valkey-5
+uv run python -m srpr.faults clear-delay valkey-1
+uv run python -m srpr.faults config-set all cluster-node-timeout 2000
+uv run python -m srpr.faults snapshot results/demo before
+```
+
+```python
+from srpr.faults import Faults
+
+faults = Faults(f"results/{run_id}/events.jsonl")
+topo = await faults.wait_stable()  # 1. stabilność, zanim opóźnienie zacznie działać
+primary = await faults.node_for("client-a")
+replica = topo.replicas_of(primary)[0]
+await faults.delay(primary, 500, only_replication_to=replica)  # 2. opóźnienie replikacji
+await asyncio.sleep(5)  # 3. odczekanie (skoki lagu tuż po włączeniu)
+await faults.kill(primary)  # 4. awaria
+```
+
+Kolejność jest istotna: `wait_stable` po włączeniu opóźnienia replikacji przy ruchu zapisów nigdy
+nie przejdzie, bo replika stale zostaje w tyle. `delay(…, 0)` niczego nie instaluje (rekord ma
+`applied: false`), więc seria przebiegów może użyć D = 0 jako poziomu odniesienia bez osobnego kodu.
+
+Pułapki:
+
+- `wait_stable` trzeba wywołać przed każdą awarią. Zaraz po założeniu klastra albo po powrocie
+  węzła replika jeszcze się synchronizuje i nie przejmie roli primary. Warunek offsetu (offset
+  repliki nie mniejszy niż offset primary odczytany wcześniej) jest spełniony także przy ruchu zapisów.
+- Termin `wait_stable` jest twardy. Sukces jest możliwy tylko wtedy, gdy sprawdzenie zakończone przed
+  terminem potwierdzi całe okno `stable_for`. Przerwy i polecenia są skracane do pozostałego czasu,
+  więc `interval` musi być wyraźnie mniejszy od `timeout`.
+- `topology()` łączy widoki wszystkich węzłów. Właściciela slotu wyznacza deklaracja z najwyższym
+  configEpoch, tak jak w Valkey Cluster. Nie wystarczy wziąć jednego „najnowszego” widoku: węzeł,
+  który głosował w wyborach, ma już wyższy currentEpoch, ale może jeszcze pokazywać starego właściciela.
+  `wait_stable` wymaga, żeby każdy widok zgadzał się z tą połączoną mapą slotów.
+- Po restarcie węzła poza `start()` (`docker start`, `docker compose up` lub `restart`) kontener
+  `rl-net-N` zostaje w starej przestrzeni sieciowej. Trzeba wtedy wykonać `docker restart -t 0 rl-net-N`.
+  Do tego czasu `partition` i `delay` kończą się błędem „the helper is not in the network namespace”,
+  bo bez tej kontroli reguły iptables trafiłyby do starej przestrzeni i nie działałyby.
+- Restart węzła usuwa jego reguły iptables i tc, więc działa jak niejawne `heal` i `clear-delay`.
+- `partition` jest asymetryczna: węzeł traci łączność z podanymi węzłami, ale aplikacje i host nadal
+  go widzą. Odcięty primary przyjmuje więc zapisy, które po failoverze przepadają. Reguły kolejnych
+  wywołań się sumują aż do `heal`. `isolate` odcina węzeł od wszystkich, także od aplikacji.
+- `reconnect` zawsze podaje adres węzła (`--ip`). Bez niego Docker nadałby najniższy wolny adres.
+  Po `isolate` i `reconnect` interfejs jest nowy, więc opóźnienia tc znikają, a reguły iptables zostają.
+- `delay` działa tylko na ruchu wychodzącym z węzła. Wariant `--replication-to` opóźnia wyłącznie
+  strumień replikacji do jednej repliki: klaster nie widzi awarii, a klienci nie widzą opóźnienia.
+  Tuż po włączeniu lag skacze nawet do kilku sekund, dlatego przed następną awarią trzeba odczekać
+  kilka sekund. Bez sztucznego opóźnienia replikacja trwa lokalnie ułamek milisekundy i `kill`
+  primary nie gubi zapisów.
+- `throttle` nie przyjmuje 0, bo `docker update --cpus 0` niczego nie resetuje. `unthrottle` ustawia
+  limit równy liczbie CPU hosta. Ograniczenie CPU widać dopiero przy obciążeniu bliskim maksimum.
+- Pierwsze użycie netem automatycznie ładuje moduły jądra hosta (`sch_netem`, `sch_prio`, `cls_u32`).
+  Zostają załadowane do restartu hosta.
+- Stan jest odczytywany poleceniem `timeout 5 valkey-cli -h <adres węzła>` wewnątrz kontenera węzła.
+  Po przekroczeniu limitu proces w kontenerze też się kończy. Partycja i opóźnienie nie ukrywają
+  węzła, bo ruch do własnego adresu idzie przez `lo`. Węzeł zabity, zamrożony (`pause`) albo odłączony
+  (`isolate`) nie odpowiada i w `topology` ma `reachable: false`.
+- netem ma kolejkę 100 000 pakietów. Domyślna kolejka (1000) przy 500 ms opóźnienia mieści tylko
+  2000 pakietów/s, a nadmiar netem po cichu odrzuca.
+- `config_set` nie zapisuje zmiany na dysku. Węzeł uruchomiony ponownie (`start` po `kill` lub `stop`)
+  wraca do wartości z wiersza poleceń, czyli ze zmiennych przy `up`. Po każdym restarcie węzła parametry
+  przebiegu trzeba więc ustawić jeszcze raz. Gdy część węzłów odmówi, `config_set` zgłasza błąd z ich listą,
+  a pozostałe węzły zostają z nową wartością.
+- `topology()` też zapisuje zdarzenie. Do częstego odpytywania lepiej użyć osobnego obiektu
+  `Faults()` bez pliku zdarzeń.
+
+Testy integracyjne modułu (marker `docker`) zabijają i odcinają węzły, więc wymagają osobnego
+środowiska bez danych eksperymentów. Bez `RL_DOCKER_TESTS=1` są pomijane:
+
+```sh
+docker compose -f infra/local/compose.yaml up -d
+docker compose -f infra/local/compose.yaml wait cluster-init
+RL_DOCKER_TESTS=1 uv run pytest -m docker -v -s   # ok. 3 min
+docker compose -f infra/local/compose.yaml --profile standalone down -v
+```
