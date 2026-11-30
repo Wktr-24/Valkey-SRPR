@@ -120,6 +120,25 @@ Nagłówki żądania: `X-Client-Id` (wymagany, znaki `[A-Za-z0-9._-]`, 1–64) i
 do logu decyzji, limiter go nie używa). Strategie dochodzą w kolejnych zmianach; do tego czasu
 każda nazwa strategii zwraca 404.
 
+### Zawieszony lub odcięty primary (ograniczenie klienta GLIDE 2.6.0)
+
+Po `docker kill` primary połączenie TCP się zamyka i klient wraca kilkaset milisekund po promocji
+repliki. Inaczej jest, gdy primary wisi, ale nie zamyka połączeń:
+
+- **Proces zamrożony** (`docker pause`, SIGSTOP). Decyzje dla tego shardu kończą się timeoutem aż
+  do wznowienia węzła, także długo po failoverze. W pomiarach przy pauzie 45 s nie było powrotu ani
+  razu. Klient nie odświeża mapy slotów po timeoutach. Okresowe sprawdzenie topologii pyta losowe
+  węzły bez limitu czasu: gdy trafi na zawieszony węzeł, czeka na niego do wznowienia i blokuje
+  kolejne sprawdzenia. Krótszy interwał tego nie zmienia. Obejścia w aplikacji nie ma.
+- **Primary odcięty od reszty klastra, ale osiągalny dla aplikacji** (partycja). Po
+  `cluster-node-timeout` węzeł odpowiada `CLUSTERDOWN`, a odpowiedź na sprawdzenie topologii
+  przychodzi. Okresowe sprawdzenie (`VALKEY_TOPOLOGY_CHECK_S`, domyślnie co 1 s) przełącza wtedy
+  ruch na nowy primary w ciągu ok. 1 s od failoveru. Przy domyślnym interwale GLIDE (60 s) ruch nie
+  wrócił aż do usunięcia partycji (45 s).
+
+GLIDE ogranicza też same odświeżenia mapy slotów: następne może ruszyć dopiero 15–30 s po
+poprzednim. Odświeżenie tuż po wcześniejszej zmianie topologii może się więc opóźnić.
+
 ### Zmienne środowiskowe
 
 | Zmienna | Domyślnie | Znaczenie |
@@ -131,6 +150,7 @@ każda nazwa strategii zwraca 404.
 | `RL_WINDOW_MS` | wymagana | okno W w ms (≥ 2) |
 | `FAIL_MODE` | `open` | `open` (wpuść, nagłówek `X-RateLimit-Degraded: fail-open`) albo `closed` (503) |
 | `VALKEY_REQUEST_TIMEOUT_MS` | `500` | timeout pojedynczego wywołania Valkey; ten sam limit obowiązuje przy nawiązywaniu połączenia, więc decyzja nie czeka dłużej także przed pierwszym połączeniem |
+| `VALKEY_TOPOLOGY_CHECK_S` | `1` | tryb klastra: co ile sekund klient GLIDE sprawdza topologię (1–3600; domyślnie w GLIDE 60 s); zob. [Zawieszony lub odcięty primary](#zawieszony-lub-odcięty-primary-ograniczenie-klienta-glide-260) |
 | `RUN_ID` | `local` | identyfikator przebiegu w logu decyzji |
 | `RESULTS_DIR` | `results` (w obrazie `/results`) | katalog wyników; względna ścieżka liczy się od katalogu roboczego |
 | `DECISION_LOG_PATH` | `<RESULTS_DIR>/<RUN_ID>/decisions/<INSTANCE_ID>.jsonl` | log decyzji (JSONL, wiersz na żądanie); ustawiona jawnie ma pierwszeństwo przed `RESULTS_DIR` |

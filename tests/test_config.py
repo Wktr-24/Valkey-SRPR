@@ -23,6 +23,7 @@ def test_required_variables_and_defaults() -> None:
     assert (config.limit, config.window_ms) == (100, 60000)
     assert config.fail_mode == "open"
     assert config.request_timeout_ms == 500
+    assert config.topology_check_s == 1
     assert config.run_id == "local"
     assert config.decision_log_path == Path("results/local/decisions/app-1.jsonl")
     assert config.log_level == "INFO"
@@ -36,6 +37,7 @@ def test_all_variables() -> None:
         "VALKEY_NODES": " 172.25.0.20 ",
         "FAIL_MODE": "CLOSED",
         "VALKEY_REQUEST_TIMEOUT_MS": "750",
+        "VALKEY_TOPOLOGY_CHECK_S": "3600",
         "RUN_ID": "20261201-143005-E3-r04",
         "DECISION_LOG_PATH": "/results/x/decisions/app-1.jsonl",
         "LOG_LEVEL": "debug",
@@ -46,6 +48,7 @@ def test_all_variables() -> None:
     assert config.valkey_nodes == (("172.25.0.20", 6379),)  # default port
     assert config.fail_mode == "closed"
     assert config.request_timeout_ms == 750
+    assert config.topology_check_s == 3600
     assert config.run_id == "20261201-143005-E3-r04"
     assert config.decision_log_path == Path("/results/x/decisions/app-1.jsonl")
     assert config.log_level == "DEBUG"
@@ -93,6 +96,9 @@ def test_minimal_window_is_two_ms() -> None:
         ("RL_WINDOW_MS", "1"),
         ("FAIL_MODE", "maybe"),
         ("VALKEY_REQUEST_TIMEOUT_MS", "0"),
+        ("VALKEY_TOPOLOGY_CHECK_S", "0"),
+        ("VALKEY_TOPOLOGY_CHECK_S", "3601"),
+        ("VALKEY_TOPOLOGY_CHECK_S", "0.5"),
         ("RUN_ID", "a b"),
         ("LOG_LEVEL", "VERBOSE"),
         ("LOG_LEVEL", "TRACE"),

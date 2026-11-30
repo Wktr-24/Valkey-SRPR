@@ -37,6 +37,7 @@ class Config:
     window_ms: int  # W: window length in ms
     fail_mode: FailMode
     request_timeout_ms: int  # timeout of a single Valkey call and of connecting (no retries)
+    topology_check_s: int  # cluster mode: interval of the client's periodic topology checks
     run_id: str
     decision_log_path: Path
     log_level: str
@@ -47,7 +48,8 @@ def load_config(env: Mapping[str, str]) -> Config:
     """Build a ``Config`` from ``env`` (usually ``os.environ``).
 
     Required: INSTANCE_ID, VALKEY_MODE, VALKEY_NODES, RL_LIMIT, RL_WINDOW_MS.
-    Optional (default): FAIL_MODE (open), VALKEY_REQUEST_TIMEOUT_MS (500), RUN_ID (local),
+    Optional (default): FAIL_MODE (open), VALKEY_REQUEST_TIMEOUT_MS (500),
+    VALKEY_TOPOLOGY_CHECK_S (1, cluster mode only), RUN_ID (local),
     RESULTS_DIR (results, relative to the working directory; the Docker image sets /results),
     DECISION_LOG_PATH (<RESULTS_DIR>/<RUN_ID>/decisions/<INSTANCE_ID>.jsonl), LOG_LEVEL (INFO),
     PORT (8080).
@@ -102,6 +104,7 @@ def load_config(env: Mapping[str, str]) -> Config:
     window_ms = integer("RL_WINDOW_MS", None, minimum=2)
     fail_mode: FailMode = choice("FAIL_MODE", "open", FAIL_MODES)
     request_timeout_ms = integer("VALKEY_REQUEST_TIMEOUT_MS", "500", minimum=1)
+    topology_check_s = integer("VALKEY_TOPOLOGY_CHECK_S", "1", minimum=1, maximum=3600)
     run_id = identifier("RUN_ID", "local")
     results_dir = get("RESULTS_DIR", "results")
     log_path_raw = get("DECISION_LOG_PATH", f"{results_dir}/{run_id}/decisions/{instance_id}.jsonl")
@@ -118,6 +121,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         window_ms=window_ms,
         fail_mode=fail_mode,
         request_timeout_ms=request_timeout_ms,
+        topology_check_s=topology_check_s,
         run_id=run_id,
         decision_log_path=Path(log_path_raw or ""),
         log_level=log_level,

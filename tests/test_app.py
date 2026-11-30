@@ -67,6 +67,7 @@ def config(tmp_path: Path) -> Config:
         window_ms=60000,
         fail_mode="open",
         request_timeout_ms=500,
+        topology_check_s=1,
         run_id="r1",
         decision_log_path=tmp_path / "decisions" / "app-1.jsonl",
         log_level="INFO",
