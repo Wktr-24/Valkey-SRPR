@@ -74,6 +74,12 @@ def test_minimal_window_is_two_ms() -> None:
     assert load_config({**REQUIRED, "RL_WINDOW_MS": "2"}).window_ms == 2
 
 
+def test_greatest_limit_and_window_match_the_functions() -> None:
+    greatest = str(2**53 - 1)
+    config = load_config({**REQUIRED, "RL_LIMIT": greatest, "RL_WINDOW_MS": greatest})
+    assert (config.limit, config.window_ms) == (2**53 - 1, 2**53 - 1)
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [
@@ -88,12 +94,14 @@ def test_minimal_window_is_two_ms() -> None:
         ("VALKEY_NODES", "a:²"),
         ("VALKEY_NODES", "a:６３７９"),
         ("RL_LIMIT", "0"),
+        ("RL_LIMIT", str(2**53)),
         ("RL_LIMIT", "1.5"),
         ("RL_LIMIT", "²"),
         ("RL_LIMIT", "１００"),
         ("RL_LIMIT", "1_000"),
         ("RL_LIMIT", "+5"),
         ("RL_WINDOW_MS", "1"),
+        ("RL_WINDOW_MS", str(2**53)),
         ("FAIL_MODE", "maybe"),
         ("VALKEY_REQUEST_TIMEOUT_MS", "0"),
         ("VALKEY_TOPOLOGY_CHECK_S", "0"),

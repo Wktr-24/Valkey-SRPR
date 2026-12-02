@@ -1,4 +1,4 @@
-"""HTTP API, FAIL_MODE and decision log records without Valkey.
+"""HTTP API, FAIL_MODE, decision log records and readiness without Valkey.
 
 A test strategy returns a prepared decision or raises ``LimiterUnavailable``; the GLIDE
 client behind the store is an autospec mock.
@@ -17,13 +17,22 @@ from unittest.mock import create_autospec
 
 import pytest
 from aiohttp.test_utils import TestClient
+from fake_valkey import FakeCluster
 from glide import ConnectionError as GlideConnectionError
 from glide import GlideClient
+from glide import TimeoutError as GlideTimeoutError
 from pytest_aiohttp import AiohttpClient
 
-from srpr.app import create_app
+from srpr import app as srpr_app
+from srpr.app import LIBRARY, STRATEGIES, create_app
 from srpr.config import Config, FailMode
 from srpr.limiter import Decision, LimiterUnavailable
+from srpr.limiter.functions import (
+    LIBRARY_NAME,
+    FixedWindowStrategy,
+    SlidingWindowStrategy,
+    library_code,
+)
 from srpr.limiter.keys import client_slot
 from srpr.store import ValkeyStore
 
@@ -31,6 +40,9 @@ ALLOW = Decision(allowed=True, count=3, limit=100, remaining=97, reset_ms=59000,
 DENY = Decision(allowed=False, count=100, limit=100, remaining=0, reset_ms=1500, server_time_ms=18)
 DOWN = LimiterUnavailable("timeout", "timed out")
 CLIENT = {"X-Client-Id": "alice"}
+# FUNCTION LIST LIBRARYNAME ratelimit of a node that has the library / does not have it.
+HAS_LIBRARY = [{b"library_name": LIBRARY_NAME.encode(), b"engine": b"LUA", b"functions": []}]
+NO_LIBRARY: list[Any] = []
 
 
 class FakeStrategy:
@@ -75,22 +87,34 @@ def config(tmp_path: Path) -> Config:
     )
 
 
+def standalone_client() -> Any:
+    """Autospec standalone GLIDE client on which loading and listing the library succeed."""
+    valkey = create_autospec(GlideClient, instance=True)
+    valkey.function_load.return_value = LIBRARY_NAME.encode()
+    valkey.function_list.return_value = HAS_LIBRARY
+    return valkey
+
+
 @pytest.fixture
 def start(aiohttp_client: AiohttpClient, config: Config) -> Start:
-    """Start the app with an optional test strategy, FAIL_MODE and a failing PING."""
+    """Start the app with an optional test strategy, FAIL_MODE, a failing PING or a prepared
+    GLIDE client mock."""
 
     async def start(
         strategy: FakeStrategy | None = None,
         *,
         fail_mode: FailMode = "open",
         ping_error: Exception | None = None,
+        valkey: Any = None,
+        seeds: list[tuple[str, int]] | None = None,
     ) -> Client:
-        valkey = create_autospec(GlideClient, instance=True)
+        if valkey is None:
+            valkey = standalone_client()
         if ping_error is not None:
             valkey.ping.side_effect = ping_error
 
         async def store_factory(_: Config) -> ValkeyStore:
-            return ValkeyStore(valkey)
+            return ValkeyStore(valkey, seeds or ())
 
         registry = {strategy.name: strategy} if strategy else {}
         app = create_app(
@@ -117,11 +141,16 @@ async def test_healthz(start: Start) -> None:
     assert await response.json() == {"status": "ok", "instance": "app-1"}
 
 
-async def test_readyz_ok(start: Start) -> None:
-    client = await start()
+async def test_startup_loads_the_library(start: Start) -> None:
+    valkey = standalone_client()
+    client = await start(valkey=valkey)
+    valkey.function_load.assert_awaited_once_with(library_code(), replace=True)
     response = await client.get("/readyz")
     assert response.status == 200
-    assert (await response.json())["ready"] is True
+    assert await response.json() == {"ready": True, "instance": "app-1"}
+    # Present on the server: checked, not loaded again.
+    valkey.function_list.assert_awaited_once_with(LIBRARY_NAME)
+    assert valkey.function_load.await_count == 1
 
 
 async def test_readyz_valkey_down(start: Start) -> None:
@@ -131,15 +160,223 @@ async def test_readyz_valkey_down(start: Start) -> None:
     body = await response.json()
     assert body["ready"] is False
     assert body["error_type"] == "connection"
+    assert body["error"] == "broken pipe"
 
 
-async def test_production_registry_is_empty(aiohttp_client: AiohttpClient, config: Config) -> None:
+async def test_starts_without_valkey_and_is_ready_after_loading(start: Start) -> None:
+    valkey = standalone_client()
+    valkey.function_load.side_effect = GlideTimeoutError("timed out")
+    # Valkey is down at startup: the app starts anyway and reports 503 until the library is
+    # loaded; /readyz itself tries to load it as well.
+    client = await start(valkey=valkey)
+    response = await client.get("/readyz")
+    assert response.status == 503
+    assert (await response.json())["error_type"] == "timeout"
+    assert (await client.get("/healthz")).status == 200
+
+    valkey.function_load.side_effect = None
+    response = await client.get("/readyz")
+    assert response.status == 200
+    assert valkey.function_load.await_args_list[-1].args == (library_code(),)
+
+
+async def test_background_loading_until_valkey_is_back(start: Start) -> None:
+    attempts: list[float] = []
+    loaded = asyncio.Event()
+
+    def function_load(*_: Any, **__: Any) -> bytes:
+        attempts.append(time.monotonic())
+        if len(attempts) == 1:
+            raise GlideTimeoutError("timed out")
+        loaded.set()
+        return LIBRARY_NAME.encode()
+
+    valkey = standalone_client()
+    valkey.function_load.side_effect = function_load
+    await start(valkey=valkey)
+    # Nobody calls /readyz here: the background task retries on its own, the first time
+    # 0.5 s after the failed startup attempt.
+    async with asyncio.timeout(3):
+        await loaded.wait()
+    assert len(attempts) == 2
+    assert attempts[1] - attempts[0] >= 0.45
+
+
+async def test_readyz_loads_a_missing_library_again(start: Start) -> None:
+    valkey = standalone_client()
+    client = await start(valkey=valkey)
+    valkey.function_list.return_value = NO_LIBRARY
+    response = await client.get("/readyz")
+    assert response.status == 200
+    assert valkey.function_load.await_count == 2
+
+    valkey.function_load.side_effect = GlideConnectionError("broken pipe")
+    response = await client.get("/readyz")
+    assert response.status == 503
+    assert (await response.json())["error_type"] == "connection"
+
+
+NODES = ("172.25.0.11:6379", "172.25.0.12:6379")
+
+
+async def test_readyz_cluster_ok(start: Start) -> None:
+    cluster = FakeCluster(*NODES)
+    client = await start(valkey=cluster.client, seeds=cluster.seeds)
+    # Loaded on both primaries at startup.
+    assert sorted(address for address, _, _ in cluster.loads) == list(NODES)
+    response = await client.get("/readyz")
+    assert response.status == 200
+    assert len(cluster.loads) == 2
+    cluster.client.ping.assert_not_awaited()
+
+
+async def test_readyz_cluster_state_fail(start: Start) -> None:
+    cluster = FakeCluster(*NODES)
+    cluster.state["172.25.0.12:6379"] = "fail"
+    client = await start(valkey=cluster.client, seeds=cluster.seeds)
+    response = await client.get("/readyz")
+    assert response.status == 503
+    body = await response.json()
+    assert body["error"] == "cluster_state not ok: 172.25.0.12:6379=fail"
+    assert body["error_type"] is None
+    # The library check is skipped while the cluster is not ok.
+    cluster.client.function_list.assert_not_awaited()
+
+
+async def test_readyz_cluster_primary_not_answering(start: Start) -> None:
+    # A dead primary that has not been failed over yet still owns slots.
+    cluster = FakeCluster(*NODES)
+    client = await start(valkey=cluster.client, seeds=cluster.seeds)
+    cluster.errors["172.25.0.12:6379"] = GlideTimeoutError("timed out")
+    response = await client.get("/readyz")
+    assert response.status == 503
+    body = await response.json()
+    assert body["error_type"] == "timeout"
+    assert body["error"] == "172.25.0.12:6379: timed out"
+
+
+async def test_readyz_cluster_library_missing_on_one_primary(start: Start) -> None:
+    cluster = FakeCluster(*NODES)
+    client = await start(valkey=cluster.client, seeds=cluster.seeds)
+    cluster.library["172.25.0.12:6379"] = False
+    response = await client.get("/readyz")
+    assert response.status == 200
+    assert cluster.library["172.25.0.12:6379"] is True
+    assert len(cluster.loads) == 4
+
+
+async def test_readyz_does_not_trust_a_load_of_another_topology(start: Start) -> None:
+    def owner(address: str, epoch: int) -> dict[str, str]:
+        view = f"id {address}@16379 master - 0 0 {epoch} connected 0-16383\n"
+        return dict.fromkeys(NODES, view)
+
+    cluster = FakeCluster(*NODES)
+    cluster.views = owner(NODES[0], 1)
+    client = await start(valkey=cluster.client, seeds=cluster.seeds)
+    release = asyncio.Event()
+    load = cluster.client.function_load.side_effect
+
+    async def held(*args: Any, **kwargs: Any) -> bytes:
+        await release.wait()
+        return load(*args, **kwargs)
+
+    cluster.client.function_load.side_effect = held
+    client.app[LIBRARY].reload_soon()  # a background load of .11 hangs ...
+    await asyncio.sleep(0.01)
+    cluster.client.function_load.side_effect = load
+    cluster.views = owner(NODES[1], 2)  # ... while .12, without the library, takes over
+    cluster.library[NODES[1]] = False
+    probe = asyncio.create_task(client.get("/readyz"))
+    await asyncio.sleep(0.05)
+    assert not probe.done()
+    release.set()
+    assert (await probe).status == 200
+    assert cluster.library[NODES[1]] is True
+
+
+NOT_FOUND = LimiterUnavailable(
+    "server", "An error was signalled by the server: - ResponseError: Function not found"
+)
+
+
+@pytest.mark.parametrize(("fail_mode", "status"), [("open", 200), ("closed", 503)])
+async def test_function_not_found_reloads_the_library_in_the_background(
+    start: Start, config: Config, fail_mode: FailMode, status: int
+) -> None:
+    valkey = standalone_client()
+    client = await start(FakeStrategy(NOT_FOUND), fail_mode=fail_mode, valkey=valkey)
+    assert valkey.function_load.await_count == 1  # startup
+    # The decisions are not retried: they go through FAIL_MODE like any other Valkey error.
+    responses = [await client.get("/limited/test", headers=CLIENT) for _ in range(3)]
+    assert [r.status for r in responses] == [status] * 3
+    for _ in range(20):
+        if valkey.function_load.await_count == 2:
+            break
+        await asyncio.sleep(0.01)
+    # Three failing decisions in a row cause one reload (one at a time, rate limited).
+    await asyncio.sleep(0.05)
+    assert valkey.function_load.await_count == 2
+    records = await decision_log(client, config)
+    assert {(r["decision"], r["error_type"]) for r in records} == {(f"fail_{fail_mode}", "server")}
+
+
+async def test_other_failures_do_not_reload_the_library(start: Start) -> None:
+    valkey = standalone_client()
+    client = await start(FakeStrategy(DOWN), valkey=valkey)
+    for _ in range(3):
+        await client.get("/limited/test", headers=CLIENT)
+    await asyncio.sleep(0.05)
+    assert valkey.function_load.await_count == 1
+
+
+def test_main_logs_listening_only_once_the_server_listens(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name, value in {
+        "INSTANCE_ID": "app-1",
+        "VALKEY_MODE": "standalone",
+        "VALKEY_NODES": "127.0.0.1:6379",
+        "RL_LIMIT": "100",
+        "RL_WINDOW_MS": "60000",
+        "PORT": "8099",
+    }.items():
+        monkeypatch.setenv(name, value)
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(srpr_app.web, "run_app", lambda app, **kwargs: calls.append(kwargs))
+    # setup_logging would replace the root handlers, including the one of caplog.
+    monkeypatch.setattr(srpr_app, "setup_logging", lambda level: None)
+    with caplog.at_level(logging.INFO):
+        srpr_app.main()
+        assert not any("listening" in r.getMessage() for r in caplog.records)
+        # aiohttp calls print once every socket is listening.
+        [kwargs] = calls
+        kwargs["print"]("======== Running on http://0.0.0.0:8099 ========")
+    assert [r.getMessage() for r in caplog.records if "listening" in r.getMessage()] == [
+        "listening on port 8099"
+    ]
+
+
+async def test_production_registry(aiohttp_client: AiohttpClient, config: Config) -> None:
+    valkey = standalone_client()
+    valkey.fcall.return_value = [1, 1, 60000, 17]
+
     async def store_factory(_: Config) -> ValkeyStore:
-        return ValkeyStore(create_autospec(GlideClient, instance=True))
+        return ValkeyStore(valkey)
 
-    client = await aiohttp_client(create_app(config, store_factory=store_factory))
-    for name in ("naive", "fixed", "sliding"):
-        assert (await client.get(f"/limited/{name}", headers=CLIENT)).status == 404
+    app = create_app(config, store_factory=store_factory)
+    client = await aiohttp_client(app)
+    strategies = app[STRATEGIES]
+    assert isinstance(strategies["fixed"], FixedWindowStrategy)
+    assert isinstance(strategies["sliding"], SlidingWindowStrategy)
+    assert sorted(strategies) == ["fixed", "sliding"]
+    # The naive baseline is not part of this registry.
+    assert (await client.get("/limited/naive", headers=CLIENT)).status == 404
+    for name in ("fixed", "sliding"):
+        response = await client.get(f"/limited/{name}", headers=CLIENT)
+        assert response.status == 200
+        assert response.headers["X-RateLimit-Remaining"] == "99"
+    functions = [call.args[0] for call in valkey.fcall.await_args_list]
+    assert functions == ["rl_fixed", "rl_sliding"]
 
 
 async def test_unknown_strategy_is_404(start: Start, config: Config) -> None:

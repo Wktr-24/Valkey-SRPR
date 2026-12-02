@@ -5,6 +5,9 @@ a fresh ``request_id`` for it, measures how long the strategy took, applies FAIL
 the strategy cannot decide (Valkey unavailable or an unexpected error), answers with rate limit
 headers and writes one line to the decision log. It never retries a Valkey call: after a failure
 the outcome is unknown, so a retry could count the same request twice.
+
+At startup the instance loads the Valkey Functions library of the atomic strategies on every
+primary; /readyz keeps checking that it is still there (see ``srpr.limiter.functions``).
 """
 
 import logging
@@ -18,7 +21,14 @@ from aiohttp import web
 
 from srpr.config import Config, ConfigError, load_config
 from srpr.decision_log import DecisionKind, DecisionLog, DecisionRecord
-from srpr.limiter import Decision, LimiterUnavailable, Strategy
+from srpr.limiter import Decision, ErrorType, LimiterUnavailable, Strategy
+from srpr.limiter.functions import (
+    FixedWindowStrategy,
+    LibraryLoader,
+    SlidingWindowStrategy,
+    is_missing_library,
+    library_code,
+)
 from srpr.limiter.keys import CLIENT_ID, client_slot
 from srpr.logs import setup_logging
 from srpr.store import ValkeyStore, shorten
@@ -34,16 +44,21 @@ type StrategyFactory = Callable[[ValkeyStore, Config], Mapping[str, Strategy]]
 CONFIG = web.AppKey("config", Config)
 STORE = web.AppKey("store", ValkeyStore)
 STRATEGIES = web.AppKey[Mapping[str, Strategy]]("strategies")
+LIBRARY = web.AppKey("library", LibraryLoader)
 DECISION_LOG = web.AppKey("decision_log", DecisionLog)
 
 
 def build_strategies(store: ValkeyStore, config: Config) -> dict[str, Strategy]:
     """Production strategy registry, keyed by the name used in ``/limited/{strategy}``.
 
-    Still empty: the atomic strategies (fixed, sliding) arrive with the Valkey Functions
-    library and the naive baseline separately; until then every strategy name returns 404.
+    The atomic strategies run in the Valkey Functions library; the naive baseline is added
+    separately.
     """
-    return {}
+    strategies: list[Strategy] = [
+        FixedWindowStrategy(store, config.limit, config.window_ms),
+        SlidingWindowStrategy(store, config.limit, config.window_ms),
+    ]
+    return {strategy.name: strategy for strategy in strategies}
 
 
 def create_app(
@@ -68,9 +83,19 @@ def create_app(
         store = await store_factory(config)
         app[STORE] = store
         app[STRATEGIES] = strategy_factory(store, config)
-        # Loading the Functions library on every primary (FUNCTION LOAD REPLACE) goes here.
         logger.info("strategies: %s", ", ".join(sorted(app[STRATEGIES])) or "(none)")
+        loader = LibraryLoader(store, library_code())
+        app[LIBRARY] = loader
+        # One attempt before the server starts listening, so that normally the library is on
+        # every primary before the first request. When Valkey is not reachable yet, the instance
+        # starts anyway and keeps trying in the background; /readyz answers 503 until then.
+        try:
+            await loader.load()
+        except LimiterUnavailable as exc:
+            logger.warning("cannot load the Functions library, retrying in the background: %s", exc)
+            loader.start_retrying()
         yield
+        await loader.stop()
         await store.close()
 
     app.cleanup_ctx.append(decision_log_ctx)
@@ -91,17 +116,38 @@ async def healthz(request: web.Request) -> web.Response:
 
 
 async def readyz(request: web.Request) -> web.Response:
-    """Readiness: 200 when Valkey answers PING, 503 otherwise.
+    """Readiness: 200 when decisions can be made in Valkey, 503 otherwise.
 
-    Only shows that the client reaches Valkey; a dead shard or a missing Functions library is
-    not detected yet.
+    Cluster mode: every primary that owns slots answers CLUSTER INFO with ``cluster_state:ok``
+    (a dead primary that has not been failed over yet does not answer, which also gives 503).
+    Standalone mode: the server answers PING. In both modes the Functions library must have been
+    loaded by this instance and still be present on every primary; a primary without it (e.g. one
+    that came back empty before a failover) gets it loaded again here. Every Valkey call is
+    bounded by the request timeout and runs on the shared client next to the decisions, without
+    blocking them.
     """
     instance = request.app[CONFIG].instance_id
+    store = request.app[STORE]
+
+    def not_ready(error: str, error_type: ErrorType | None = None) -> web.Response:
+        body = {"ready": False, "instance": instance, "error_type": error_type, "error": error}
+        return web.json_response(body, status=503)
+
     try:
-        await request.app[STORE].ping()
+        primaries = None
+        if store.is_cluster:
+            # One reading of the topology for both checks (and a reload), so they see the same
+            # primaries.
+            primaries = await store.primaries()
+            states = await store.cluster_states(primaries)
+            failing = [f"{node}={state}" for node, state in sorted(states.items()) if state != "ok"]
+            if failing:
+                return not_ready("cluster_state not ok: " + ", ".join(failing))
+        else:
+            await store.ping()
+        await request.app[LIBRARY].ensure(primaries)
     except LimiterUnavailable as exc:
-        body = {"ready": False, "instance": instance, "error_type": exc.error_type}
-        return web.json_response({**body, "error": exc.message}, status=503)
+        return not_ready(exc.message, exc.error_type)
     return web.json_response({"ready": True, "instance": instance})
 
 
@@ -182,6 +228,10 @@ async def limited(request: web.Request) -> web.Response:
     )
     if failure is not None and unexpected is None:
         logger.debug("limiter unavailable (%s) request_id=%s: %s", kind, request_id, failure)
+        if is_missing_library(failure):
+            # A primary without the library (e.g. back empty before a failover): this decision
+            # has already gone through FAIL_MODE, the reload runs in the background.
+            request.app[LIBRARY].reload_soon()
     body = {
         "allowed": kind in ("allow", "fail_open"),
         "client_id": client_id,
@@ -218,12 +268,13 @@ def main() -> None:
     )
     # Access lines cost time on every request, so they are written only when debugging.
     access_log = logging.getLogger("aiohttp.access") if logger.isEnabledFor(logging.DEBUG) else None
-    logger.info("listening on port %d", config.port)
     web.run_app(
         create_app(config),
         port=config.port,
         access_log=access_log,
-        print=None,
+        # run_app calls print once the sockets are listening (after startup, which loads the
+        # Functions library), so the line below marks the moment the instance accepts requests.
+        print=lambda *_: logger.info("listening on port %d", config.port),
         # Listen queue for connection bursts from the load generator (aiohttp default: 128).
         backlog=1024,
         # Below Docker's 10 s stop timeout, so cleanup (decision log flush) runs before SIGKILL.

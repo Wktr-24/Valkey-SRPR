@@ -18,6 +18,10 @@ VALKEY_MODES: tuple[ValkeyMode, ...] = ("cluster", "standalone")
 FAIL_MODES: tuple[FailMode, ...] = ("open", "closed")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
+# The Valkey Functions accept integers up to 2^53 - 1 (Lua numbers are doubles); a greater limit or
+# window would start fine and then make every decision fail.
+MAX_FUNCTION_INT = 2**53 - 1
+
 # Identifiers that end up in file names, HTTP headers and the decision log.
 _IDENTIFIER = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
@@ -99,9 +103,9 @@ def load_config(env: Mapping[str, str]) -> Config:
     valkey_mode: ValkeyMode = choice("VALKEY_MODE", None, VALKEY_MODES)
     nodes_raw = get("VALKEY_NODES")
     valkey_nodes = _parse_nodes(nodes_raw, errors) if nodes_raw is not None else ()
-    limit = integer("RL_LIMIT", None, minimum=1)
+    limit = integer("RL_LIMIT", None, minimum=1, maximum=MAX_FUNCTION_INT)
     # W >= 2: the fixed window sets PEXPIRE W-1, which must stay positive.
-    window_ms = integer("RL_WINDOW_MS", None, minimum=2)
+    window_ms = integer("RL_WINDOW_MS", None, minimum=2, maximum=MAX_FUNCTION_INT)
     fail_mode: FailMode = choice("FAIL_MODE", "open", FAIL_MODES)
     request_timeout_ms = integer("VALKEY_REQUEST_TIMEOUT_MS", "500", minimum=1)
     topology_check_s = integer("VALKEY_TOPOLOGY_CHECK_S", "1", minimum=1, maximum=3600)

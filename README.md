@@ -113,12 +113,74 @@ oznacza decyzję według `FAIL_MODE`. Tak samo traktowany jest nieoczekiwany wyj
 |---|---|
 | `GET /limited/{strategy}` | jedna decyzja limitera; 200 (wpuszczone, też fail-open), 429 (limit, `Retry-After`), 503 (limiter niedostępny przy `FAIL_MODE=closed`), 400 (brak lub zły `X-Client-Id`, za długi `X-Request-Id`), 404 (nieznana strategia) |
 | `GET /healthz` | proces żyje (bez kontaktu z Valkey) |
-| `GET /readyz` | Valkey odpowiada na PING (200), inaczej 503; nie wykrywa jeszcze martwego shardu ani braku biblioteki Functions |
+| `GET /readyz` | gotowość do decyzji (200), inaczej 503 z polami `error_type` i `error`; zob. [Biblioteka Functions i `/readyz`](#biblioteka-functions-i-readyz) |
 
 Nagłówki żądania: `X-Client-Id` (wymagany, znaki `[A-Za-z0-9._-]`, 1–64) i opcjonalny
 `X-Request-Id` (najwyżej 128 znaków, dłuższy daje 400 bez rekordu w logu decyzji; trafia tylko
-do logu decyzji, limiter go nie używa). Strategie dochodzą w kolejnych zmianach; do tego czasu
-każda nazwa strategii zwraca 404.
+do logu decyzji, limiter go nie używa).
+
+### Strategie
+
+| `{strategy}` | Algorytm | Klucz klienta | Funkcja Valkey |
+|---|---|---|---|
+| `fixed` | okno stałe: licznik; okno zaczyna się przy pierwszym wpuszczonym żądaniu i trwa dokładnie `RL_WINDOW_MS` | `rl:{<client>}:fw` (string z TTL) | `rl_fixed` |
+| `sliding` | okno przesuwne: w dowolnych `RL_WINDOW_MS` najwyżej `RL_LIMIT` wpuszczeń | `rl:{<client>}:sw` (sorted set wpuszczonych żądań) | `rl_sliding` |
+
+Każda decyzja to jedno wywołanie `FCALL` (jedna runda sieciowa) na primary, który trzyma slot
+klienta. Funkcja z biblioteki `ratelimit` (`src/srpr/limiter/ratelimit.lua`) atomowo sprawdza i
+aktualizuje stan, więc limit jest globalny niezależnie od liczby instancji aplikacji. Czas pochodzi
+z `TIME` serwera (`server_time_ms` w logu decyzji). Odrzucone żądania nie zużywają limitu.
+W `sliding` elementem zbioru jest `request_id` wygenerowany przez aplikację (UUID), nigdy
+`X-Request-Id` od klienta. Strategia naiwna (`naive`) nie jest jeszcze dostępna (404).
+
+### Biblioteka Functions i `/readyz`
+
+Plik `ratelimit.lua` jest zasobem pakietu `srpr.limiter` (trafia do wheela i do obrazu).
+
+- **Start instancji:** jedno `FUNCTION LOAD REPLACE` na każdym primary, zanim instancja zacznie
+  przyjmować żądania. Każda instancja ładuje więc własną wersję biblioteki, a repliki dostają ją
+  przez replikację. W trybie klastra lista primary to właściciele slotów według `CLUSTER NODES`
+  pytanych bezpośrednio węzłów z `VALKEY_NODES`. Liczą się odpowiedzi, które przyszły w limicie
+  czasu. Gdy widoki się różnią (np. odcięty stary primary wciąż uważa sloty za swoje), zakres slotów
+  należy do primary z najwyższym `configEpoch`, tak jak rozstrzyga sam klaster. Polecenie trafia do
+  każdego primary osobno i równolegle.
+
+  Route `AllPrimaries` klienta GLIDE nie wystarcza. Obejmuje tylko primary z mapy slotów klienta,
+  z którymi klient ma połączenie, a klient odświeża tę mapę dopiero pod ruchem na dany shard albo
+  przy okresowym sprawdzeniu. Dlatego martwy primary, który wciąż ma sloty, zostałby po cichu
+  pominięty, a świeżo promowany primary również. Polecenie mogłoby za to trafić do starego
+  primary, który wrócił już jako replika. Każde wywołanie ma limit `VALKEY_REQUEST_TIMEOUT_MS`.
+- **Valkey niedostępny przy starcie:** instancja i tak startuje (`/healthz` = 200). Ładowanie jest
+  ponawiane w tle po 0,5, 1, 2 i 4 s, a potem co 5 s, aż do skutku, z wpisem WARNING przy
+  każdej nieudanej próbie. Do tego czasu `/readyz` zwraca 503.
+- **`/readyz`:** jedno odczytanie topologii (jak wyżej) na wywołanie, wspólne dla wszystkich
+  sprawdzeń. W trybie klastra każdy właściciel slotów musi odpowiedzieć na `CLUSTER INFO`
+  z `cluster_state:ok`. Martwy albo zawieszony primary, którego replika jeszcze nie przejęła, daje
+  503 z adresem węzła (np. `172.25.0.11:6379: timed out`). 503 może też przyjść bez adresu, gdy
+  żaden węzeł z `VALKEY_NODES` nie odpowie w limicie czasu (`CLUSTER NODES of …`). W trybie
+  standalone wystarczy odpowiedź na `PING`.
+
+  Potem `FUNCTION LIST LIBRARYNAME ratelimit` na każdym primary. Jeśli któremuś brakuje biblioteki,
+  instancja od razu ładuje ją ponownie (WARNING „missing on some primary, loading it again”)
+  i odpowiada 200, gdy się uda. Endpoint korzysta z tego samego klienta co decyzje i nie blokuje
+  ich obsługi.
+
+  200 oznacza, że klaster jest sprawny według węzłów i biblioteka jest na każdym primary.
+  `/readyz` nie sprawdza:
+  - możliwości zapisu, np. `NOREPLICAS` przy `min-replicas-to-write` albo `OOM`;
+  - tego, czy klient GLIDE tej instancji kieruje już ruch shardu do nowego primary. Przy
+    zawieszonym starym primary `/readyz` zwraca 200 po failoverze, choć decyzje dla tego shardu
+    nadal kończą się timeoutem (zob. niżej).
+- **Failover:** promowana replika ma już bibliotekę (biblioteki replikują się jak dane), więc
+  decyzje wracają bez ponownego ładowania.
+- **Primary, który wrócił pusty przed failoverem** (np. restart bez danych AOF): ani on, ani jego
+  replika, która zsynchronizuje się od niego, nie mają biblioteki. `FCALL` na tym shardzie kończy
+  się wtedy błędem `Function not found`. Ta decyzja zapada według `FAIL_MODE` (`error_type` =
+  `server`) i nie jest ponawiana. Instancja od razu uruchamia w tle ponowne `FUNCTION LOAD
+  REPLACE` na wszystkich primary (WARNING „Function not found in a decision, loading the Functions
+  library again”). Naraz działa najwyżej jedno takie doładowanie, a kolejne może ruszyć najwcześniej
+  po 1 s, więc seria błędnych decyzji daje jedno doładowanie, a nie jedno na żądanie. Gdy nie ma
+  ruchu, brak biblioteki wykrywa najbliższe wywołanie `/readyz`.
 
 ### Zawieszony lub odcięty primary (ograniczenie klienta GLIDE 2.6.0)
 
@@ -201,9 +263,11 @@ użytkownika; pliki logu należą wtedy do użytkownika hosta o UID 1000.
 
 ### Testy integracyjne
 
-`tests/integration/` sprawdza mapowanie błędów klienta na prawdziwym serwerze Valkey. Bez
-`VALKEY_HOST` testy są pomijane; z `VALKEY_REQUIRED=1` brak `VALKEY_HOST` jest błędem. Wymagają
-osobnego, jednorazowego serwera: jeden z testów na chwilę wstrzymuje wszystkich klientów serwera
+`tests/integration/` sprawdza na prawdziwym serwerze Valkey (tryb standalone) bibliotekę Functions,
+mapowanie błędów klienta i pełną ścieżkę aplikacji: HTTP → `FCALL` dla `fixed` i `sliding`,
+ładowanie biblioteki przy starcie i `/readyz`. Bez `VALKEY_HOST` testy są pomijane; z
+`VALKEY_REQUIRED=1` brak `VALKEY_HOST` jest błędem. Wymagają osobnego, jednorazowego serwera:
+testy usuwają i ładują bibliotekę `ratelimit` i na chwilę wstrzymują wszystkich klientów serwera
 (`CLIENT PAUSE`).
 
 ```sh
