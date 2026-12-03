@@ -22,6 +22,8 @@ from glide import (
     AdvancedGlideClusterClientConfiguration,
     ByAddressRoute,
     ClosingError,
+    ExpirySet,
+    ExpiryType,
     GlideClient,
     GlideClientConfiguration,
     GlideClusterClient,
@@ -151,6 +153,21 @@ class ValkeyStore:
         """Call a Valkey Function on the primary that owns ``key``."""
         try:
             return await self._client.fcall(function, keys=[key], arguments=list(args))
+        except GlideError as exc:
+            raise to_unavailable(exc) from exc
+
+    async def get(self, key: str) -> bytes | None:
+        """GET ``key`` (used only by the naive strategy); None when the key does not exist."""
+        try:
+            return await self._client.get(key)
+        except GlideError as exc:
+            raise to_unavailable(exc) from exc
+
+    async def set(self, key: str, value: str, px: int | None = None) -> None:
+        """SET ``key`` with PX ``px`` ms, or with KEEPTTL when ``px`` is None (naive strategy)."""
+        expiry = ExpirySet(ExpiryType.MILLSEC, px) if px else ExpirySet(ExpiryType.KEEP_TTL, None)
+        try:
+            await self._client.set(key, value, expiry=expiry)
         except GlideError as exc:
             raise to_unavailable(exc) from exc
 

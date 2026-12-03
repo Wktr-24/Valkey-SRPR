@@ -30,6 +30,7 @@ from srpr.limiter.functions import (
     library_code,
 )
 from srpr.limiter.keys import CLIENT_ID, client_slot
+from srpr.limiter.naive import NaiveStrategy
 from srpr.logs import setup_logging
 from srpr.store import ValkeyStore, shorten
 
@@ -51,12 +52,13 @@ DECISION_LOG = web.AppKey("decision_log", DecisionLog)
 def build_strategies(store: ValkeyStore, config: Config) -> dict[str, Strategy]:
     """Production strategy registry, keyed by the name used in ``/limited/{strategy}``.
 
-    The atomic strategies run in the Valkey Functions library; the naive baseline is added
-    separately.
+    The atomic strategies run in the Valkey Functions library; ``naive`` is the non-atomic
+    GET/SET baseline they are compared with.
     """
     strategies: list[Strategy] = [
         FixedWindowStrategy(store, config.limit, config.window_ms),
         SlidingWindowStrategy(store, config.limit, config.window_ms),
+        NaiveStrategy(store, config.limit, config.window_ms),
     ]
     return {strategy.name: strategy for strategy in strategies}
 

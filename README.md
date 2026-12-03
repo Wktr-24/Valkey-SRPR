@@ -129,13 +129,19 @@ do logu decyzji, limiter go nie używa).
 |---|---|---|---|
 | `fixed` | okno stałe: licznik; okno zaczyna się przy pierwszym wpuszczonym żądaniu i trwa dokładnie `RL_WINDOW_MS` | `rl:{<client>}:fw` (string z TTL) | `rl_fixed` |
 | `sliding` | okno przesuwne: w dowolnych `RL_WINDOW_MS` najwyżej `RL_LIMIT` wpuszczeń | `rl:{<client>}:sw` (sorted set wpuszczonych żądań) | `rl_sliding` |
+| `naive` | okno stałe bez atomowości: `GET`, porównanie w Pythonie, `SET` (zob. niżej) | `rl:{<client>}:naive` (string z TTL) | brak |
 
 Każda decyzja to jedno wywołanie `FCALL` (jedna runda sieciowa) na primary, który trzyma slot
 klienta. Funkcja z biblioteki `ratelimit` (`src/srpr/limiter/ratelimit.lua`) atomowo sprawdza i
 aktualizuje stan, więc limit jest globalny niezależnie od liczby instancji aplikacji. Czas pochodzi
 z `TIME` serwera (`server_time_ms` w logu decyzji). Odrzucone żądania nie zużywają limitu.
 W `sliding` elementem zbioru jest `request_id` wygenerowany przez aplikację (UUID), nigdy
-`X-Request-Id` od klienta. Strategia naiwna (`naive`) nie jest jeszcze dostępna (404).
+`X-Request-Id` od klienta.
+
+Strategia `naive` (klucz `rl:{<client>}:naive`, `src/srpr/limiter/naive.py`) to punkt odniesienia
+dla wersji atomowych: `GET`, porównanie w Pythonie, `SET` (pierwszy raz z `PX`, potem z `KEEPTTL`).
+To dwie rundy sieciowe bez atomowości, więc przy współbieżnych żądaniach jednego klienta wpuszcza
+więcej niż limit. `server_time_ms` w logu decyzji jest `null`, a `X-RateLimit-Reset` to całe okno.
 
 ### Biblioteka Functions i `/readyz`
 

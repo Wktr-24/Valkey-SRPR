@@ -34,6 +34,7 @@ from srpr.limiter.functions import (
     library_code,
 )
 from srpr.limiter.keys import client_slot
+from srpr.limiter.naive import NaiveStrategy
 from srpr.store import ValkeyStore
 
 ALLOW = Decision(allowed=True, count=3, limit=100, remaining=97, reset_ms=59000, server_time_ms=17)
@@ -368,9 +369,8 @@ async def test_production_registry(aiohttp_client: AiohttpClient, config: Config
     strategies = app[STRATEGIES]
     assert isinstance(strategies["fixed"], FixedWindowStrategy)
     assert isinstance(strategies["sliding"], SlidingWindowStrategy)
-    assert sorted(strategies) == ["fixed", "sliding"]
-    # The naive baseline is not part of this registry.
-    assert (await client.get("/limited/naive", headers=CLIENT)).status == 404
+    assert isinstance(strategies["naive"], NaiveStrategy)
+    assert sorted(strategies) == ["fixed", "naive", "sliding"]
     for name in ("fixed", "sliding"):
         response = await client.get(f"/limited/{name}", headers=CLIENT)
         assert response.status == 200

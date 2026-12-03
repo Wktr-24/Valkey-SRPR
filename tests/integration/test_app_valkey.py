@@ -93,7 +93,7 @@ async def client_id(admin: GlideClient) -> AsyncIterator[str]:
     """A fresh client id; its keys are deleted after the test."""
     cid = uuid.uuid4().hex
     yield cid
-    await admin.delete([client_key(cid, "fw"), client_key(cid, "sw")])
+    await admin.delete([client_key(cid, "fw"), client_key(cid, "sw"), client_key(cid, "naive")])
 
 
 @pytest.mark.parametrize("strategy", ["fixed", "sliding"])
@@ -132,6 +132,25 @@ async def test_http_decisions_through_the_library(
     assert {(r["strategy"], r["slot"], r["error_type"]) for r in records} == {
         (strategy, client_slot(client_id), None)
     }
+
+
+async def test_naive_get_set_through_http(
+    aiohttp_client: AiohttpClient, tmp_path: Path, client_id: str, admin: GlideClient
+) -> None:
+    config = app_config(tmp_path, limit=3, window_ms=60000)
+    client = await aiohttp_client(create_app(config))
+    headers = {"X-Client-Id": client_id}
+    statuses = [(await client.get("/limited/naive", headers=headers)).status for _ in range(4)]
+    assert statuses == [200, 200, 200, 429]
+    # The counter got the window as TTL on the first SET and kept it on the later ones.
+    key = client_key(client_id, "naive")
+    assert await admin.get(key) == b"3"
+    assert 0 < await admin.pttl(key) <= 60000
+
+    await client.close()
+    records = read_log(config)
+    assert [r["decision"] for r in records] == ["allow", "allow", "allow", "deny"]
+    assert {r["server_time_ms"] for r in records} == {None}
 
 
 async def test_sliding_window_members_are_the_generated_request_ids(
