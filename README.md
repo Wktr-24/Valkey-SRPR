@@ -270,10 +270,20 @@ mapowanie błędów klienta i pełną ścieżkę aplikacji: HTTP → `FCALL` dla
 testy usuwają i ładują bibliotekę `ratelimit` i na chwilę wstrzymują wszystkich klientów serwera
 (`CLIENT PAUSE`).
 
+`tests/integration/test_cluster_valkey.py` sprawdza to samo na prawdziwym kliencie klastrowym.
+Wymaga jednowęzłowego klastra, który ma wszystkie sloty i ogłasza adres, pod którym łączą się
+testy (`cluster-announce-ip`). Adres podają `VALKEY_CLUSTER_HOST` i `VALKEY_CLUSTER_PORT`. Bez
+nich testy są pomijane, a z `VALKEY_REQUIRED=1` brak adresu jest błędem. W CI węzeł uruchamia
+osobny krok `docker run`, bo kontenerowi usługi GitHub Actions nie można zmienić polecenia.
+
 ```sh
 docker run -d --name valkey-test -p 127.0.0.1:6380:6379 valkey/valkey:9.2.0
-VALKEY_HOST=127.0.0.1 VALKEY_PORT=6380 uv run pytest tests/integration
-docker rm -f valkey-test
+docker run -d --name valkey-test-cluster -p 127.0.0.1:7001:7001 valkey/valkey:9.2.0 \
+  valkey-server --port 7001 --cluster-enabled yes --cluster-announce-ip 127.0.0.1
+docker exec valkey-test-cluster valkey-cli -p 7001 cluster addslotsrange 0 16383
+VALKEY_HOST=127.0.0.1 VALKEY_PORT=6380 VALKEY_CLUSTER_HOST=127.0.0.1 VALKEY_CLUSTER_PORT=7001 \
+  uv run pytest tests/integration
+docker rm -f valkey-test valkey-test-cluster
 ```
 
 ## Wstrzykiwanie awarii
