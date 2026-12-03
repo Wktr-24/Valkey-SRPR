@@ -24,9 +24,11 @@ uv run pytest
 ## Lokalny klaster Valkey
 
 `infra/local/compose.yaml` (projekt Compose `rl`, sieć `rl` 172.25.0.0/24) uruchamia klaster
-Valkey 9.2 z 6 węzłów (3 primary + 3 repliki), kontenery pomocnicze do wstrzykiwania awarii
-i jednorazowy `cluster-init`. Żaden port nie jest wystawiony na hosta. Trwałość zapewnia tylko AOF
-z `appendfsync everysec`, snapshoty RDB są wyłączone (`save ""`).
+Valkey 9.2 z 6 węzłów (3 primary + 3 repliki), kontenery pomocnicze do wstrzykiwania awarii,
+jednorazowy `cluster-init` i trzy instancje aplikacji (opis w sekcji
+[Cały system lokalnie](#cały-system-lokalnie)). Na hosta wystawione są tylko porty aplikacji
+(127.0.0.1:8081–8083); węzły Valkey są osiągalne wyłącznie w sieci `rl`. Trwałość zapewnia tylko
+AOF z `appendfsync everysec`, snapshoty RDB są wyłączone (`save ""`).
 
 | Usługa | Kontener | Adres | Rola |
 |---|---|---|---|
@@ -34,10 +36,12 @@ z `appendfsync everysec`, snapshoty RDB są wyłączone (`save ""`).
 | `net-1`…`net-6` | `rl-net-1`…`6` | sieć węzła N | `nicolaka/netshoot` z `NET_ADMIN`: iptables i tc działają na interfejsie węzła |
 | `cluster-init` | `rl-cluster-init` | dynamiczny (172.25.0.128/25) | zakłada klaster, jeśli go nie ma, i czeka na stabilność |
 | `valkey-standalone` | `rl-valkey-standalone` | 172.25.0.20 | pojedynczy węzeł bez klastra (profil `standalone`) |
+| `app-1`…`app-3` | `rl-app-1`…`3` | 172.25.0.31–33 | instancje aplikacji (obraz `rl-app:local` budowany z `Dockerfile`); porty 127.0.0.1:8081–8083 |
 
 Uruchomienie i sprawdzenie (z katalogu głównego repozytorium):
 
 ```sh
+mkdir -p results                          # log decyzji instancji, zob. „Cały system lokalnie”
 docker compose -f infra/local/compose.yaml up -d
 docker compose -f infra/local/compose.yaml wait cluster-init   # czeka na koniec, podaje kod wyjścia
 docker compose -f infra/local/compose.yaml logs cluster-init
@@ -180,7 +184,7 @@ Plik `ratelimit.lua` jest zasobem pakietu `srpr.limiter` (trafia do wheela i do 
   REPLACE` na wszystkich primary (WARNING „Function not found in a decision, loading the Functions
   library again”). Naraz działa najwyżej jedno takie doładowanie, a kolejne może ruszyć najwcześniej
   po 1 s, więc seria błędnych decyzji daje jedno doładowanie, a nie jedno na żądanie. Gdy nie ma
-  ruchu, brak biblioteki wykrywa najbliższe wywołanie `/readyz`.
+  ruchu, brak biblioteki wykrywa najbliższe wywołanie `/readyz` (w Compose healthcheck co 5 s).
 
 ### Zawieszony lub odcięty primary (ograniczenie klienta GLIDE 2.6.0)
 
@@ -285,6 +289,79 @@ VALKEY_HOST=127.0.0.1 VALKEY_PORT=6380 VALKEY_CLUSTER_HOST=127.0.0.1 VALKEY_CLUS
   uv run pytest tests/integration
 docker rm -f valkey-test valkey-test-cluster
 ```
+
+## Cały system lokalnie
+
+`infra/local/compose.yaml` uruchamia razem z klastrem trzy instancje aplikacji `app-1`…`app-3`
+w trybie `cluster`. Obraz `rl-app:local` buduje się z `Dockerfile` repozytorium przy pierwszym
+`up`; po zmianie kodu trzeba dodać `--build`. Instancje startują dopiero po udanym
+`cluster-init`. Ich healthcheck co 5 s wywołuje `/readyz`, które przy okazji doładowuje brakującą
+bibliotekę Functions.
+
+```sh
+mkdir -p results    # musi istnieć przed up, inaczej Compose zgłosi błąd montowania
+docker compose -f infra/local/compose.yaml up -d --build --wait
+docker compose -f infra/local/compose.yaml ps
+```
+
+`--wait` kończy się, gdy klaster jest stabilny, a instancje są zdrowe. Katalog `results` musi
+istnieć przed `up`: bez niego Docker utworzyłby go jako root i instancje (UID 1000) nie mogłyby
+pisać logu, dlatego montowanie ma wyłączone automatyczne tworzenie katalogu.
+
+Przykładowe żądania (porty 8081–8083 to `app-1`…`app-3`):
+
+```sh
+curl -s localhost:8081/readyz
+curl -i -H 'X-Client-Id: alice' localhost:8081/limited/sliding
+curl -i -H 'X-Client-Id: alice' -H 'X-Request-Id: test-1' localhost:8082/limited/fixed
+
+# Ten sam klient na trzech instancjach: limit jest wspólny (domyślnie 100 w 10 s),
+# więc 120 szybkich żądań daje 100 × 200 i 20 × 429.
+for i in $(seq 1 120); do
+  curl -s -o /dev/null -w '%{http_code}\n' -H 'X-Client-Id: bob' "localhost:808$((i % 3 + 1))/limited/fixed"
+done | sort | uniq -c
+```
+
+Odpowiedź zawiera nagłówki `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (ms),
+`X-Instance-Id` i `X-Request-Id`; odpowiedź 429 także `Retry-After` (s).
+
+Logi:
+
+- log decyzji: `results/<RUN_ID>/decisions/app-N.jsonl` w katalogu repozytorium (domyślnie
+  `results/local/decisions/`), jeden wiersz JSON na decyzję, pliki należą do UID 1000;
+- log diagnostyczny instancji: `docker compose -f infra/local/compose.yaml logs -f app-1` (albo
+  `docker logs rl-app-1`).
+
+Parametry instancji (zmienne środowiskowe przy `up`):
+
+| Zmienna | Domyślnie | Znaczenie |
+|---|---|---|
+| `RL_LIMIT` | 100 | limit L |
+| `RL_WINDOW_MS` | 10000 | okno W w ms |
+| `FAIL_MODE` | `open` | `open` albo `closed` |
+| `RUN_ID` | `local` | przebieg: log decyzji w `results/<RUN_ID>/decisions/` |
+| `VALKEY_REQUEST_TIMEOUT_MS` | 500 | timeout pojedynczego wywołania Valkey |
+| `VALKEY_TOPOLOGY_CHECK_S` | 1 | interwał okresowego sprawdzania topologii przez klienta (s) |
+| `LOG_LEVEL` | `INFO` | poziom logu diagnostycznego |
+| `VALKEY_MODE`, `VALKEY_NODES` | `cluster`, węzły 172.25.0.11–16 | tryb i adresy startowe (wariant standalone niżej) |
+
+Tak jak parametry węzłów trzeba je podawać przy każdym `up`. Zmieniona wartość odtwarza tylko
+instancje aplikacji, a węzły zostają, jeśli ich parametry się nie zmieniły. Przykład:
+
+```sh
+RUN_ID=20261201-143005-kill-r01 FAIL_MODE=closed docker compose -f infra/local/compose.yaml up -d --wait
+```
+
+Wariant standalone: te same trzy instancje łączą się z `valkey-standalone`. Klaster też działa,
+bo instancje zależą od `cluster-init`, ale nie dostaje ruchu.
+
+```sh
+VALKEY_MODE=standalone VALKEY_NODES=172.25.0.20:6379 \
+  docker compose -f infra/local/compose.yaml --profile standalone up -d --wait
+```
+
+Zatrzymanie: `docker compose -f infra/local/compose.yaml --profile standalone down -v`. Logi
+w `results/` zostają.
 
 ## Wstrzykiwanie awarii
 
@@ -397,6 +474,7 @@ Testy integracyjne modułu (marker `docker`) zabijają i odcinają węzły, wię
 środowiska bez danych eksperymentów. Bez `RL_DOCKER_TESTS=1` są pomijane:
 
 ```sh
+mkdir -p results
 docker compose -f infra/local/compose.yaml up -d
 docker compose -f infra/local/compose.yaml wait cluster-init
 RL_DOCKER_TESTS=1 uv run pytest -m docker -v -s   # ok. 3 min

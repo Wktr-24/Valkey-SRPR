@@ -11,10 +11,15 @@
 # - cluster-init: one-shot container that creates the cluster if needed and waits
 #   until it is stable;
 # - valkey-standalone: single non-cluster node for comparing the cluster with a
-#   standalone server (profile "standalone").
+#   standalone server (profile "standalone");
+# - app-1..3: rate limiter application instances (image built from the repository
+#   Dockerfile), started once cluster-init has finished successfully.
 #
-# No ports are published on the host; everything talks over the "rl" network.
-# Application instances (app-1..3) will be added later.
+# Only the application ports are published, on 127.0.0.1:8081-8083; the Valkey nodes
+# are reachable over the "rl" network only. The instances write their decision logs
+# to results/<RUN_ID>/decisions/ in the repository; the results directory must exist
+# before "up" (mkdir -p results), otherwise Docker would create it owned by root and
+# the instances (UID 1000) could not write to it.
 name: rl
 
 # Common definition of a cluster node. Experiment parameters come from
@@ -52,6 +57,52 @@ x-net-sidecar: &net-sidecar
   cap_add: [NET_ADMIN]
   # tini as PID 1, so "sleep" stops immediately on docker stop / restart.
   init: true
+
+# Common definition of an application instance (python -m srpr.app, see README).
+# Rate limiter parameters come from environment variables of "docker compose" with the
+# defaults below; like the node parameters they must be given on every "up" (a changed
+# value recreates the instances). VALKEY_MODE=standalone with
+# VALKEY_NODES=172.25.0.20:6379 points the same instances at valkey-standalone.
+x-app: &app
+  build:
+    context: ../..
+  image: rl-app:local
+  environment: &app-env
+    VALKEY_MODE: ${VALKEY_MODE:-cluster}
+    VALKEY_NODES: ${VALKEY_NODES:-172.25.0.11:6379,172.25.0.12:6379,172.25.0.13:6379,172.25.0.14:6379,172.25.0.15:6379,172.25.0.16:6379}
+    RL_LIMIT: ${RL_LIMIT:-100}
+    RL_WINDOW_MS: ${RL_WINDOW_MS:-10000}
+    FAIL_MODE: ${FAIL_MODE:-open}
+    VALKEY_REQUEST_TIMEOUT_MS: ${VALKEY_REQUEST_TIMEOUT_MS:-500}
+    VALKEY_TOPOLOGY_CHECK_S: ${VALKEY_TOPOLOGY_CHECK_S:-1}
+    RUN_ID: ${RUN_ID:-local}
+    RESULTS_DIR: /results
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  volumes:
+    # ./results of the repository; not created automatically (see the header).
+    - type: bind
+      source: ../../results
+      target: /results
+      bind:
+        create_host_path: false
+  # /readyz checks the cluster state and the Functions library on every primary and
+  # loads the library again where it is missing, so this check also repairs a primary
+  # that came back empty. urlopen fails on any status other than 2xx.
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request as u; u.urlopen('http://127.0.0.1:8080/readyz', timeout=3)
+    interval: 5s
+    timeout: 4s
+    retries: 3
+    start_period: 10s
+    start_interval: 1s
+  depends_on:
+    # "healthy" nodes are not a working cluster yet; cluster-init waits until it is.
+    cluster-init:
+      condition: service_completed_successfully
 
 services:
   valkey-1:
@@ -206,6 +257,39 @@ services:
     networks:
       rl:
         ipv4_address: 172.25.0.20
+
+  app-1:
+    <<: *app
+    container_name: rl-app-1
+    environment:
+      <<: *app-env
+      INSTANCE_ID: app-1
+    ports: ["127.0.0.1:8081:8080"]
+    networks:
+      rl:
+        ipv4_address: 172.25.0.31
+
+  app-2:
+    <<: *app
+    container_name: rl-app-2
+    environment:
+      <<: *app-env
+      INSTANCE_ID: app-2
+    ports: ["127.0.0.1:8082:8080"]
+    networks:
+      rl:
+        ipv4_address: 172.25.0.32
+
+  app-3:
+    <<: *app
+    container_name: rl-app-3
+    environment:
+      <<: *app-env
+      INSTANCE_ID: app-3
+    ports: ["127.0.0.1:8083:8080"]
+    networks:
+      rl:
+        ipv4_address: 172.25.0.33
 
 networks:
   rl:
