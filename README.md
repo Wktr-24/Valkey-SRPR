@@ -8,8 +8,10 @@ atomowej z naiwną oraz eksperymenty z awariami i skalowaniem klastra.
 
 ## Dokumentacja
 
+- [Diagramy sekwencji](docs/sekwencja.md)
 - [Architektura](docs/architektura.md)
 - [Funkcjonalności](docs/funkcjonalnosci.md)
+- [Przyrosty](docs/przyrosty.md)
 - [Użyte biblioteki](docs/biblioteki.md)
 
 ## Wymagania
