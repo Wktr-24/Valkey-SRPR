@@ -6,6 +6,12 @@ Kilka instancji aplikacji HTTP (Python, aiohttp) współdzieli stan rate limiter
 Projekt obejmuje implementację algorytmów (fixed window, sliding window), porównanie wersji
 atomowej z naiwną oraz eksperymenty z awariami i skalowaniem klastra.
 
+## Dokumentacja
+
+- [Architektura](docs/architektura.md)
+- [Funkcjonalności](docs/funkcjonalnosci.md)
+- [Użyte biblioteki](docs/biblioteki.md)
+
 ## Wymagania
 
 - [uv](https://docs.astral.sh/uv/)
