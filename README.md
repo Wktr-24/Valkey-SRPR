@@ -506,6 +506,7 @@ w sieci `rl` pod adresem 172.25.0.50), wstrzykuje awarie przez `srpr.faults` i l
 mkdir -p results
 uv run python -m srpr.experiments run e0 e1 e3 e4 e5 e6   # ok. 40 min
 uv run python -m srpr.experiments run e2a e2b             # ok. 70 min
+uv run python -m srpr.experiments report                  # docs/wyniki/README.md + wykresy
 docker compose -f infra/local/compose.yaml --profile standalone down -v
 ```
 

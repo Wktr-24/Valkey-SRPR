@@ -6,11 +6,13 @@ clients in turn. Two strategies run side by side as two k6 scenarios unless stat
 """
 
 import asyncio
+import json
 import shutil
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
-from srpr.experiments.runner import Run, set_valkey_cpus, steady
+from srpr.experiments.runner import RESULTS, Run, set_valkey_cpus, steady
 from srpr.limiter.keys import client_key, client_slot, key_slot
 
 STRATEGIES = ("fixed", "sliding")
@@ -180,3 +182,12 @@ async def e6() -> None:
 
 
 EXPERIMENTS = {"e0": e0, "e1": e1, "e3": e3, "e4": e4, "e5": e5, "e6": e6}
+
+
+def latest_runs() -> list[Path]:
+    """Directories of finished runs (with analysis.json), oldest first."""
+    return sorted(p.parent for p in RESULTS.glob("*/analysis.json"))
+
+
+def load_analysis(run_dir: Path) -> dict[str, Any]:
+    return json.loads((run_dir / "analysis.json").read_text())
