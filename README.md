@@ -494,3 +494,39 @@ docker compose -f infra/local/compose.yaml wait cluster-init
 RL_DOCKER_TESTS=1 uv run pytest -m docker -v -s   # ok. 3 min
 docker compose -f infra/local/compose.yaml --profile standalone down -v
 ```
+
+## Eksperymenty
+
+Moduł `srpr.experiments` przeprowadza eksperymenty E0–E6 na środowisku lokalnym: sam uruchamia
+Compose z parametrami przebiegu, generuje obciążenie k6 (obraz `grafana/k6:2.4.0`, kontener
+w sieci `rl` pod adresem 172.25.0.50), wstrzykuje awarie przez `srpr.faults` i liczy wyniki.
+Środowisko musi być na wyłączność eksperymentów (przebiegi odtwarzają kontenery i zabijają węzły).
+
+```sh
+mkdir -p results
+uv run python -m srpr.experiments run e0 e1 e3 e4 e5 e6   # ok. 40 min
+uv run python -m srpr.experiments run e2a e2b             # ok. 70 min
+docker compose -f infra/local/compose.yaml --profile standalone down -v
+```
+
+| Eksperyment | Co robi |
+|---|---|
+| E0 | rozkład 10 000 klientów na shardy, sloty kluczy `rate:client:A/B/C`, hash tag, CROSSSLOT |
+| E1 | B ∈ {200, 500, 1000} równoczesnych żądań jednego klienta na 3 instancje; naive, fixed, sliding |
+| E2 | standalone vs klaster, rosnące tempo, 10 000 klientów; seria A: pełny Valkey, seria B: 0,2 rdzenia na węzeł |
+| E3 | kill primary gorącego klienta pod obciążeniem; NODE_TIMEOUT 2000/5000/15000, fail-open i fail-closed |
+| E4 | opóźniona replikacja (0/100/500 ms) i kill primary: utracone wpuszczenia |
+| E5 | primary odcięty od klastra na 20 s; min-replicas-to-write 0/1, fail-open i fail-closed |
+| E6 | opóźnienie sieci 20/100/600 ms na jednym primary |
+
+Każdy przebieg zapisuje katalog `results/<run_id>/`: `run.json` (parametry, wersje, commit,
+chwile awarii), `decisions/` (log decyzji instancji; w E2 usuwany po analizie, bo ma ok. 1 GB),
+`client/` (podsumowanie k6 i log żądań `requests.csv`: `start_ms,status,duration_ms,error_code,
+client_id,client_request_id,strategy,scenario`), `events.jsonl` (awarie), `cluster/` (migawki
+klastra przed i po) oraz `analysis.json` (metryki). Główna miara poprawności to nadwyżka:
+największa liczba wpuszczeń jednego klienta w jednym oknie minus L, liczona według semantyki
+strategii na czasie serwera Valkey; decyzje podjęte bez Valkey (`fail_open`, `fail_closed`)
+są liczone osobno.
+
+Tempa E2 są dobrane do maszyny z 32 rdzeniami: przy jednym procesie na instancję granicą jest
+aplikacja (ok. 45 tys. decyzji/s), dlatego seria B ogranicza Valkey, żeby pokazać skalowanie klastra.
