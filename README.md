@@ -495,6 +495,13 @@ RL_DOCKER_TESTS=1 uv run pytest -m docker -v -s   # ok. 3 min
 docker compose -f infra/local/compose.yaml --profile standalone down -v
 ```
 
+## Demo
+
+`scripts/demo.sh` pokazuje krok po kroku (Enter): klaster i trzy instancje z limitem 100 żądań
+na 60 s, 120 żądań jednego klienta rozłożonych na wszystkie instancje (100 × 200, 20 × 429),
+węzeł z licznikiem klienta, kill tego primary pod ruchem (okno fail-open, potem znowu 429 z nowego
+primary) i powrót węzła jako repliki.
+
 ## Eksperymenty
 
 Moduł `srpr.experiments` przeprowadza eksperymenty E0–E6 na środowisku lokalnym: sam uruchamia
