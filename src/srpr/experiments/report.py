@@ -29,6 +29,16 @@ def _groups() -> dict[str, dict[str, list[dict[str, Any]]]]:
     return groups
 
 
+def _natural(text: str) -> list[Any]:
+    """Sort key that orders numbers inside names by value (nt2000 before nt15000)."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", text)]
+
+
+def _pl(number: str) -> str:
+    """Decimal comma, as in the rest of the Polish report."""
+    return number.replace(".", ",")
+
+
 def _stat(values: list[float]) -> str:
     """Mean of the repetitions, with the range when they differ."""
     if not values:
@@ -120,7 +130,7 @@ def _e2(runs: dict[str, list[dict[str, Any]]], md: list[str]) -> None:
             dropped = a["client"]["dropped_iterations"]
             p50 = a["client"]["p50_ms"]
             rate = a["decided_per_s"] / 1000
-            cells = [f"{rate:.1f}", f"{p50:.2f}", f"{p99:.1f}", str(int(dropped))]
+            cells = [_pl(f"{rate:.1f}"), _pl(f"{p50:.2f}"), _pl(f"{p99:.1f}"), str(int(dropped))]
             rows.append([mode, s, str(k), *cells])
         if not rows:
             continue
@@ -148,7 +158,7 @@ def _e2(runs: dict[str, list[dict[str, Any]]], md: list[str]) -> None:
 def _failure(name: str, title: str, runs: dict[str, list[dict[str, Any]]], md: list[str]) -> None:
     md.append(f"## {name}. {title}\n")
     rows = []
-    for variant, rs in sorted(runs.items()):
+    for variant, rs in sorted(runs.items(), key=lambda kv: _natural(kv[0])):
         for s in ("fixed", "sliding"):
             if not any(s in a["hot"] for a in rs):
                 continue
@@ -163,7 +173,7 @@ def _failure(name: str, title: str, runs: dict[str, list[dict[str, Any]]], md: l
               "decyzje bez Valkey", "niedostępność [s]"]  # fmt: skip
     md.append(_table(header, rows))
     shards = []
-    for variant, rs in sorted(runs.items()):
+    for variant, rs in sorted(runs.items(), key=lambda kv: _natural(kv[0])):
         a = rs[-1]
         for node, kinds in sorted(a["by_shard"].items()):
             fails = sum(v for k, v in kinds.items() if k.startswith("fail"))
@@ -185,8 +195,8 @@ def _timeline(a: dict[str, Any], name: str, md: list[str], title: str) -> None:
                         ("fail_closed", "tab:red")):  # fmt: skip
         values = [series[str(s)].get(kind, 0) for s in secs]
         if any(values):
-            ax.plot(secs, values, label=kind, color=color)
-    t0 = run["marks"]["load_start"]
+            ax.step(secs, values, where="post", label=kind, color=color)
+    t0 = a["t0_ms"]
     for mark, at in run["marks"].items():
         if mark not in ("load_start", "load_end"):
             ax.axvline((at - t0) / 1000, color="black", linestyle="--", linewidth=1)
@@ -211,7 +221,8 @@ def _e6(runs: dict[str, list[dict[str, Any]]], md: list[str]) -> None:
         for node, lat in sorted(a["shard_latency_during_fault"].items()):
             fails = sum(v for k, v in a["by_shard"].get(node, {}).items() if k.startswith("fail"))
             rows.append([variant[1:], node + (" (wolny)" if node == slow else ""),
-                         f"{_ms(lat['p50_us']) or 0:.2f}", f"{_ms(lat['p99_us']) or 0:.1f}",
+                         _pl(f"{_ms(lat['p50_us']) or 0:.2f}"),
+                         _pl(f"{_ms(lat['p99_us']) or 0:.1f}"),
                          str(fails)])  # fmt: skip
     header = ["opóźnienie [ms]", "primary", "p50 decyzji [ms]", "p99 decyzji [ms]", "fail_open"]
     md.append(_table(header, rows))

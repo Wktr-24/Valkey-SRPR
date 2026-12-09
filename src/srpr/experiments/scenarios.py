@@ -72,20 +72,20 @@ async def e1(repetitions: int = 3, strategies: tuple[str, ...] = (*STRATEGIES, "
 
 
 async def e2(series: str) -> None:
-    """Scaling: standalone vs cluster, increasing rate, one strategy per run.
+    """Scaling: standalone vs cluster, increasing rate, sliding window (the heavier strategy).
     Series A: full Valkey; series B: Valkey limited to 0.2 CPU per node. Decision logs are
     removed after the analysis (they reach about 1 GB per run)."""
-    rates = (10, 20, 30, 40, 45, 50) if series == "A" else (10, 15, 20, 30, 40)
+    rates = (10, 30, 50) if series == "A" else (10, 20, 40)
     cpus = None if series == "A" else 0.2
     try:
         for mode in ("standalone", "cluster"):
-            for s in STRATEGIES:
+            for s in ("sliding",):
                 for k in rates:
                     run = Run("E2", f"{series}-{mode}-{s}-{k}k", {"series": series, "cpus": cpus})
                     await run.up(limit=100, window_ms=10000, mode=mode)
                     await set_valkey_cpus(cpus)
-                    scenario = steady("load", s, k * 1000, 900, 40, clients=10000)
-                    await run.start_load([scenario], warm=10, log=False)
+                    scenario = steady("load", s, k * 1000, 900, 25, clients=10000)
+                    await run.start_load([scenario], warm=5, log=False)
                     await run.wait_load()
                     await run.finish()
                     shutil.rmtree(run.dir / "decisions")

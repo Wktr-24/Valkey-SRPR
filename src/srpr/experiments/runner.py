@@ -117,7 +117,14 @@ class Run:
             node_timeout=node_timeout,
             request_timeout_ms=request_timeout_ms,
         )
-        await asyncio.to_thread(_run, [*COMPOSE, "up", "-d", "--wait"], env)
+        # --build: an image built from older code would lack newer strategies (404 for them).
+        up = [*COMPOSE, "up", "-d", "--wait", "--build"]
+        try:
+            await asyncio.to_thread(_run, up, env)
+        except RuntimeError:
+            # Seen once right after a rebuild: --wait checked a container while it was being
+            # replaced ("has no healthcheck configured"); a second call finds them healthy.
+            await asyncio.to_thread(_run, up, env)
         topology = await self.faults.wait_stable()
         self.slot_owners = {
             n.name: [list(r) for r in n.slots] for n in topology.nodes if n.role == "primary"

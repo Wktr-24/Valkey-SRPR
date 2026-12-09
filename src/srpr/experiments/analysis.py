@@ -143,6 +143,7 @@ def analyze(run_dir: Path) -> dict[str, Any]:
     duration_s = max(1, (last_ms - main_from)) / 1000
     result: dict[str, Any] = {
         "run_id": run["run_id"],
+        "t0_ms": t0,  # start of the load: second 0 of the timeline
         "experiment": run["experiment"],
         "variant": run["variant"],
         "params": {k: v for k, v in params.items() if k != "scenarios"},
