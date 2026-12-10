@@ -16,34 +16,31 @@ flowchart LR
     ERR --> FC[503 fail-closed]
 ```
 
-## Co system umie na końcu projektu
+## Co działa
 
-- Trzy instancje aplikacji egzekwują wspólny limit (domyślnie 100 żądań w 10 s), niezależnie od
-  tego, która instancja dostała żądanie.
-- Klaster Valkey 3 primary + 3 repliki uruchamiany jednym poleceniem `docker compose`.
-- Dwie strategie atomowe w Valkey Functions: fixed window i sliding window.
-- Strategia naiwna `GET`/`SET` do porównania z wersjami atomowymi.
-- Przy awarii Valkey instancja odpowiada według `FAIL_MODE`: 200 z nagłówkiem
-  `X-RateLimit-Degraded` (open) albo 503 (closed).
-- Log każdej decyzji i moduł wstrzykiwania awarii (kill, partycja, opóźnienie).
-- Wyniki pomiarów: przepustowość, latencja decyzji, błędne decyzje, czas powrotu po awarii.
+- Trzy instancje aplikacji pilnują wspólnego limitu, np. 100 żądań w 10 s na klienta.
+- Klaster Valkey (3 primary i 3 repliki) uruchamiany jednym poleceniem.
+- Strategie `fixed` i `sliding` jako funkcje Lua wykonywane atomowo w Valkey.
+- Strategia `naive` (`GET` i `SET` z aplikacji) do porównania.
+- Przy awarii Valkey: `FAIL_MODE=open` wpuszcza (200), `FAIL_MODE=closed` odrzuca (503).
+- Log każdej decyzji i moduł do wywoływania awarii.
+- Pomiary: przepustowość, czas decyzji, żądania ponad limit, czas niedostępności po awarii.
 
 ## Eksperymenty
 
 | Eksperyment | Co sprawdzamy |
 |---|---|
-| Partycjonowanie | jak klucze klientów rozkładają się na sloty i shardy |
-| Współbieżne żądania | setki żądań jednego klienta naraz: naive vs atomowe |
-| Skalowanie | jeden węzeł Valkey vs klaster przy rosnącym ruchu i liczbie klientów |
-| Awaria węzła | kill primary z licznikiem: ile trwa niedostępność, co z żądaniami |
-| Utrata zapisu | kill primary zaraz po zapisie: czy po failoverze stan jest aktualny |
-| Partycja sieci | odcięcie primary od klastra i stan po ponownym połączeniu |
-| Wolny węzeł | opóźnienie sieci jednego primary |
+| Partycjonowanie | jak klucze klientów rozkładają się na shardy |
+| Współbieżność | setki żądań jednego klienta naraz: naive i wersje atomowe |
+| Skalowanie | jeden węzeł Valkey i klaster przy rosnącym ruchu |
+| Awaria węzła | ile trwa przerwa po zabiciu primary |
+| Utrata zapisu | czy po przejęciu przez replikę licznik jest aktualny |
+| Partycja sieci | co się dzieje, gdy primary straci kontakt z klastrem |
+| Wolny węzeł | opóźnienie sieci na jednym primary |
 
 ## Demo
 
-1. Klaster i trzy instancje uruchomione lokalnie.
-2. Ten sam klient wysyła żądania na zmianę do trzech instancji: po 100 żądaniach przychodzi 429,
-   niezależnie od instancji.
-3. Kill primary z licznikiem klienta na żywo: żądania przechodzą w trybie fail-open, a po kilku
-   sekundach replika przejmuje i decyzje wracają.
+1. Uruchamiamy klaster i trzy instancje.
+2. Jeden klient wysyła 120 żądań po kolei do trzech instancji: 100 razy 200, 20 razy 429.
+3. Zabijamy primary z licznikiem klienta. Przez kilka sekund działa tryb awaryjny, potem replika
+   przejmuje i limit znowu działa.

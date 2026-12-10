@@ -3,7 +3,8 @@
 //   steady: {name, strategy, rate, vus, duration, start?, clients | client}  constant arrival rate
 //   burst:  {name, strategy, burst, client}  `burst` requests at one moment, one per VU
 // `client` = one (hot) client shared by all requests, `clients` = that many clients in turn.
-// With LOG=1 every request is one CSV line on the console (client/requests.csv, see README).
+// With LOG=1 every request is one CSV line on the console (client/requests.csv):
+//   start_ms,status,duration_ms,error_code,client_id,client_request_id,strategy,scenario
 import http from 'k6/http';
 import exec from 'k6/execution';
 import { sleep } from 'k6';

@@ -1,12 +1,10 @@
 # Diagramy sekwencji
 
-Cztery sytuacje: zwykłe żądanie, ten sam klient na dwóch instancjach, przekierowanie `MOVED`
-i awaria primary.
-
 ## 1. Zwykłe żądanie
 
-Każde żądanie to jedna decyzja limitera i jedno wywołanie `FCALL` na primary, który trzyma slot
-klienta. Funkcja w Valkey sprawdza i aktualizuje licznik atomowo.
+Instancja wywołuje funkcję Lua (`FCALL`) na węźle primary, który trzyma licznik klienta. Funkcja
+sprawdza i zwiększa licznik w jednym kroku. Instancja zapisuje decyzję w logu i odpowiada 200
+albo 429.
 
 ```mermaid
 sequenceDiagram
@@ -29,8 +27,7 @@ sequenceDiagram
 
 ## 2. Ten sam klient na dwóch instancjach
 
-Instancje nie trzymają żadnego stanu. Licznik klienta jest w jednym kluczu w Valkey, więc limit
-jest wspólny dla wszystkich instancji.
+Instancje nie pamiętają nic same. Obie pytają ten sam klucz w Valkey, więc limit jest wspólny.
 
 ```mermaid
 sequenceDiagram
@@ -51,9 +48,8 @@ sequenceDiagram
 
 ## 3. Przekierowanie MOVED
 
-Klient valkey-glide trzyma mapę slotów. Gdy slot zmienił właściciela, stary węzeł odpowiada
-`MOVED`. Klient sam ponawia polecenie na nowym węźle (serwer niczego nie wykonał) i odświeża mapę
-slotów. Aplikacja tego nie widzi.
+Gdy slot zmienił właściciela, stary węzeł odpowiada `MOVED`. Biblioteka valkey-glide sama wysyła
+polecenie do nowego węzła i aktualizuje mapę slotów.
 
 ```mermaid
 sequenceDiagram
@@ -71,12 +67,11 @@ sequenceDiagram
     G-->>A: wynik
 ```
 
-## 4. Awaria primary i failover
+## 4. Awaria primary
 
-Primary z licznikiem klienta pada. Do czasu przejęcia przez replikę wywołania kończą się
-timeoutem (500 ms) albo błędem połączenia. Aplikacja nie ponawia, tylko stosuje `FAIL_MODE`.
-Po `cluster-node-timeout` (lokalnie 5 s) replika zostaje nowym primary, a klient znajduje ją przy
-okresowym sprawdzeniu topologii (co 1 s).
+Do czasu przejęcia przez replikę zapytania kończą się timeoutem (500 ms). Aplikacja nie ponawia
+ich, tylko odpowiada według `FAIL_MODE`: `open` wpuszcza, `closed` zwraca 503. Po
+`cluster-node-timeout` (5 s) replika zostaje nowym primary.
 
 ```mermaid
 sequenceDiagram
@@ -102,5 +97,4 @@ sequenceDiagram
     A-->>K: 200 albo 429
 ```
 
-Zapis, który primary przyjął, ale nie zdążył wysłać do repliki, przepada przy failoverze.
-Licznik po przejęciu może więc być mniejszy niż przed awarią.
+Zapisy, których primary nie zdążył przekazać replice, giną przy przejęciu.
